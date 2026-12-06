@@ -154,7 +154,7 @@ JNIEXPORT jbyteArray JNICALL Java_com_re3thor_hud_NativeState_heartbeat(JNIEnv *
 #define A_COMBINE     0x52AF00u   /* 8 bytes an entry: type, a, b, result, amount; a = 0xFF ends it */
 #define A_ITEM_INFO   0x52AC50u   /* 4 bytes an item: kind, stack limit, -, slot flags */
 #define A_UNLOCKS     0xA61F60u   /* bit array, most significant bit first (0x426AB0) */
-enum { ACT_NONE, ACT_DONE, ACT_BAD, ACT_BUSY, ACT_NONEED, ACT_FULL, ACT_MENU, ACT_LOADED, ACT_NOMIX, ACT_CHOOSE };
+enum { ACT_NONE, ACT_DONE, ACT_BAD, ACT_BUSY, ACT_NONEED, ACT_FULL, ACT_MENU, ACT_LOADED, ACT_NOMIX, ACT_CHOOSE, ACT_MINES };
 
 static volatile int g_act_req = -1;     /* seq << 16 | second slot (0xFF: none) << 8 | choice << 4 | slot, or -1 */
 static volatile int g_act_seq;
@@ -199,12 +199,27 @@ static int slot_count(void) {
     return n < 8 || n > 10 ? 8 : n;
 }
 
-/* Jill under control and not aiming; else the action is refused ("Not now"). */
+/* The game is somewhere its status screen couldn't open now: the conditions the status key
+ * is checked against (0x42BCC6), or the status screen, map or item box already open
+ * (0x01000000 in the game state, set at 0x42BD50; the map sets it too). Jill's routine stays
+ * 01 00 behind those screens, so they need their own test. */
+static int game_paused(void) {
+    uint32_t gs = MEM32(A_GAME_STATE);
+    return (gs & 0x01000000u)                  /* status screen, map, item box */
+        || (gs & 0x00000400u)                  /* the status key is ignored (events) */
+        || (MEM8(0xA57468u) & 0x80)            /* likewise */
+        || (MEM32(0xA61F5Cu) & 0x10000000u)    /* likewise */
+        || MEM8(0xA628C4u)                     /* a screen fade under way (0x424F40) */
+        || MEM8(0xA587A0u) || MEM8(0xA587A1u); /* a sub-screen asked for, opening next frame */
+}
+
+/* Jill under control and not aiming, no menu or event; else the action is refused ("Not now"). */
 static int jill_free(const char *what, int slot) {
     uint8_t r0 = MEM8(A_PLAYER + 4), r1 = MEM8(A_PLAYER + 5), r2 = MEM8(A_PLAYER + 6);
-    if (r0 == 1 && r1 == 0) return 1;
-    fprintf(stderr, "[act] %s slot %d refused: routine %02X %02X %02X, state %08X\n",
-            what, slot, r0, r1, r2, MEM32(A_GAME_STATE));
+    int paused = game_paused();
+    if (r0 == 1 && r1 == 0 && !paused) return 1;
+    fprintf(stderr, "[act] %s slot %d refused: routine %02X %02X %02X, state %08X%s\n",
+            what, slot, r0, r1, r2, MEM32(A_GAME_STATE), paused ? " (menu or event)" : "");
     return 0;
 }
 
@@ -246,7 +261,10 @@ static int use_now(int slot) {
  *   4  grenade launcher rounds: an empty launcher takes B; a loaded one swaps, its rounds
  *      going back to B as the entry's amount item
  *   2  gunpowder with the reloading tool, 5  gunpowder with grenade rounds: see mix_powder
- *   6  0x6E on a weapon: not handled; nor the mine thrower's reload (0x4DAA70 does more): "Use menu"
+ *   6  0x6E on a weapon: not handled: "Use menu"
+ *   0 with the mine thrower (0x0C) first: as 0x4DAA70 does it, only into an empty thrower
+ *      ("Still loaded") and with none of its mines out in the room ("Mines out"); the mines'
+ *      work is cleared (0x453640) and their models made again (0x454A50), then as 0
  * The menu's second step (0x4DB760, its cases by 0x64 below as K_*) writes the slots; when the
  * weapon in hand changes kind, it is equipped again as the status screen does on closing. */
 enum { K_MIX, K_ALL, K_PART, K_SWAP = 5, K_UNLOAD = 7 };
@@ -364,11 +382,18 @@ static int combine_now(int src, int dst, int choice) {
     uint32_t e = is && id ? combine_entry(is, id) : 0;
     if (!e) return ACT_NOMIX;
     uint8_t type = MEM8(e), first = MEM8(e + 1), res = MEM8(e + 3), extra = MEM8(e + 4);
-    if (type >= 6 || (type == 0 && first == 0x0C)) return ACT_MENU;
+    if (type >= 6) return ACT_MENU;
     if (type == 2 || type == 5) return mix_powder(inv, src, dst, e, choice);
     if (!jill_free("combine", dst)) return ACT_BUSY;
     int ai = id == first ? dst : src, bi = ai == dst ? src : dst;
     uint32_t A = inv + 4u * ai, B = inv + 4u * bi;
+    if (type == 0 && first == 0x0C) {                  /* the mine thrower */
+        if (MEM8(A + 1) > 0) return ACT_LOADED;
+        if (hle_call_guest(0x453820u, 0, NULL) != 0) return ACT_MINES;
+        uint32_t pl = A_PLAYER;
+        hle_call_guest(0x453640u, 1, &pl);
+        hle_call_guest(0x454A50u, 0, NULL);
+    }
     uint16_t unlimited = (MEM8(A + 2) & 3) == 3 ? 3 : 0;
     uint8_t before = MEM8(A), was_a = MEM8(A + 1), item_b = MEM8(B), was_b = MEM8(B + 1);
     int kind = -1;
@@ -434,6 +459,43 @@ static int combine_now(int src, int dst, int choice) {
     return ACT_DONE;
 }
 
+/* ---- item names ----
+ * As the status screen finds one (0x42F290): an item that turns into another once a flag is
+ * set (its info byte 2, a bit of 0xA62078) is named as that one (byte - 0x55); the name is at
+ * 0x51AF10 plus the item's offset (u16 table 0x51B7EC), in the game's text code, ended by a
+ * byte from 0xF0. 0xEA and a byte is a ligature (the "S." of S.T.A.R.S.). */
+static int item_name(int item, char *out, int cap) {
+    if (!g_re3_booted || item <= 0 || item >= 0x90) return 0;
+    uint8_t bl = MEM8(0x52AC52u + 4u * (uint32_t)item);
+    if (bl && (MEM8(0xA62078u + (bl >> 3)) & (0x80 >> (bl & 7)))) item = bl - 0x55;
+    if (item <= 0 || item >= 0x90) return 0;
+    uint32_t p = 0x51AF10u + MEM16(0x51B7ECu + 2u * (uint32_t)item);
+    int n = 0;
+    for (int k = 0; k < 48 && n < cap - 3; k++) {
+        uint8_t c = MEM8(p + (uint32_t)k);
+        if (c >= 0xF0) break;
+        if (c == 0xEA) {
+            uint8_t g = MEM8(p + (uint32_t)++k);
+            if (g >= 0x24 && g <= 0x27) out[n++] = "STAR"[g - 0x24], out[n++] = '.';
+            continue;
+        }
+        char ch = c == 0x00 ? ' ' : c == 0x01 ? '.' : c == 0x3A ? '\'' : c == 0x09 || c == 0x0A ? '"'
+                : c >= 0x0C && c <= 0x15 ? (char)('0' + c - 0x0C)
+                : c >= 0x1D && c <= 0x36 ? (char)('A' + c - 0x1D)
+                : c >= 0x3D && c <= 0x56 ? (char)('a' + c - 0x3D) : 0;
+        if (ch) out[n++] = ch;
+    }
+    out[n] = 0;
+    return n;
+}
+
+/* The game's name for an item, or null. */
+JNIEXPORT jstring JNICALL Java_com_re3thor_hud_NativeState_itemName(JNIEnv *env, jclass cls, jint item) {
+    (void)cls;
+    char name[64];
+    return item_name(item, name, sizeof name) ? (*env)->NewStringUTF(env, name) : NULL;
+}
+
 /* Called once a frame on the game thread (re3_pad.c's poll). */
 void re3_actions_poll(void) {
     int req = g_act_req;
@@ -441,7 +503,12 @@ void re3_actions_poll(void) {
     g_act_req = -1;
     int a = req & 0x0F, choice = (req >> 4) & 0x0F, b = (req >> 8) & 0xFF;
     g_act_options = 0;
-    g_act_result = (req >> 16) << 4 | (b == 0xFF ? use_now(a) : combine_now(a, b, choice));
+    int r = b == 0xFF ? use_now(a) : combine_now(a, b, choice);
+    /* the status screen keeps each slot's picture, and the EQUIP box's, in VRAM: this flag in
+     * its work (0xA35EE0 + 0x14, set by the game too when slots shift, 0x4DEB46) has it load
+     * them all again the next time it opens (0x45DD8B) */
+    if (r == ACT_DONE) MEM32(0xA35EF4u) |= 0x40000000u;
+    g_act_result = (req >> 16) << 4 | r;
 }
 
 /* Queue "use what is in this slot" (equip a weapon, use a healing item); returns the

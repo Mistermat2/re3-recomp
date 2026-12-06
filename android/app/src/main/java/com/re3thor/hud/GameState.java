@@ -28,7 +28,7 @@ final class GameState {
     /** For ACT_CHOOSE: the two items the game could make (normal, enhanced rounds). */
     int actOption1, actOption2;
     static final int ACT_DONE = 1, ACT_BAD = 2, ACT_BUSY = 3, ACT_NONEED = 4, ACT_FULL = 5, ACT_MENU = 6,
-            ACT_LOADED = 7, ACT_NOMIX = 8, ACT_CHOOSE = 9;
+            ACT_LOADED = 7, ACT_NOMIX = 8, ACT_CHOOSE = 9, ACT_MINES = 10;
     /** Script flag groups re3hud sends (0, 3, 4, 7, 48), raw bytes. */
     final Map<Integer, byte[]> flags = new HashMap<>();
 

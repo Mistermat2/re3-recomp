@@ -28,10 +28,14 @@ ignores. Not affiliated with or endorsed by Capcom. Resident Evil is a trademark
   the game's own item pictures and counts, and the equipped weapon outlined. Without opening
   the game's menu:
   - tap a weapon to equip it, or a healing item to use it
-  - drag one item onto another to combine them: reload a weapon, merge ammo, mix herbs or
-    gunpowder, load enhanced rounds, swap grenade launcher rounds
-  - it works while Jill is free to move (not while aiming) and follows the game's own
-    rules; when something can't be done, the slot says why ("Full", "Not now", ...)
+  - drag one item onto another to combine them: reload a weapon (the mine thrower too),
+    merge ammo, mix herbs, load enhanced rounds, swap grenade launcher rounds
+  - make rounds: drag the reloading tool onto gunpowder (or gunpowder onto grenade rounds);
+    once the game would offer enhanced rounds, the page asks which to make
+  - long-press a slot to see the item's name
+  - it works while Jill is free to move (not while aiming, or with the game's own menu or
+    map open) and follows the game's own rules: the slot flashes green when it's done, or
+    says why not ("Full", "Not now", ...)
 - Setup on the device from your own GOG folder: no PC tools needed.
 - Soft reset: hold Select + Start for 2 s.
 

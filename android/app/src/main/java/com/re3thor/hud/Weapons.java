@@ -35,7 +35,7 @@ final class Weapons {
         switch (id) {
             case 0x02: case 0x03: case 0x0D: return 0x15;
             case 0x05: return 0x16;
-            case 0x04: return 0x17;
+            case 0x04: case 0x10: return 0x17;
             case 0x06: return 0x18;
             case 0x07: return 0x19;
             case 0x08: return 0x1A;

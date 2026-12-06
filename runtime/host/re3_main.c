@@ -183,44 +183,6 @@ static void *watchdog(void *arg) {
     return NULL;
 }
 
-/* RE3_EQUIPWATCH=1: finds the code that equips a weapon. Polls the equipped slot and item
- * (0xA6228C, as the tracker reads them) as fast as it can and keeps the last game functions
- * it saw running (g_cur_func); when the pair changes it logs them, newest last. */
-static void *equip_watch(void *arg) {
-    (void)arg;
-    enum { KEEP = 32 };
-    uint32_t seen[KEEP] = {0};
-    int idx = 0, primed = 0;
-    uint16_t last = 0;
-    for (;;) {
-        uint32_t f = *(volatile uint32_t *)&g_cur_func;
-        if (f != seen[(idx + KEEP - 1) % KEEP]) seen[idx++ % KEEP] = f;
-        if (!g_re3_booted) { usleep(1000); continue; }
-        uint16_t now = *(volatile uint16_t *)&MEM16(0xA6228Cu);
-        if (primed && now != last) {
-            char line[KEEP * 8 + 1], *p = line;
-            for (int i = 0; i < KEEP; i++) p += sprintf(p, " %06X", seen[(idx + i) % KEEP]);
-            fprintf(stderr, "[equip] slot %u item %02X -> slot %u item %02X; funcs:%s\n",
-                    last & 0xFF, last >> 8, now & 0xFF, now >> 8, line);
-#ifdef __ANDROID__
-            __android_log_print(ANDROID_LOG_INFO, "re3", "[equip] %02X/%02X -> %02X/%02X:%s",
-                                last & 0xFF, last >> 8, now & 0xFF, now >> 8, line);
-#endif
-        }
-        last = now;
-        /* and Jill's routine bytes (0xA5CBF8: control, sub-state...), to learn which states
-         * tap-to-equip may act in */
-        static uint32_t last_r;
-        uint32_t r = *(volatile uint32_t *)&MEM32(0xA5CBF8u);
-        if (primed && r != last_r)
-            fprintf(stderr, "[routine] %02X %02X %02X %02X state %08X\n", r & 0xFF, r >> 8 & 0xFF,
-                    r >> 16 & 0xFF, r >> 24, MEM32(0xA5C880u));
-        last_r = r;
-        primed = 1;
-    }
-    return NULL;
-}
-
 int main(int argc, char **argv) {
 #ifdef __ANDROID__
     const char *ext = SDL_AndroidGetExternalStoragePath();
@@ -248,7 +210,6 @@ int main(int argc, char **argv) {
     if (pthread_create(&t, &a, game_thread, NULL) != 0) { fprintf(stderr, "[re3] no game thread\n"); return 1; }
     if (getenv("RE3_WATCH")) { pthread_t w; pthread_create(&w, NULL, watchdog, NULL); }
     if (getenv("RE3_SETHP")) { pthread_t h; pthread_create(&h, NULL, hold_hp, NULL); }
-    if (getenv("RE3_EQUIPWATCH")) { pthread_t e; pthread_create(&e, NULL, equip_watch, NULL); }
     if (getenv("RE3_TRACE")) win32hle_trace = 1;
     pthread_join(t, NULL);
     fflush(stderr);

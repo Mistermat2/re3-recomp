@@ -82,7 +82,10 @@ final class HudView extends View {
                 if (!button(e)) { big = !big; invalidate(); }
                 return true;
             }
-            @Override public void onLongPress(MotionEvent e) { if (!items) performLongClick(); }
+            @Override public void onLongPress(MotionEvent e) {
+                if (items) showName(e.getX(), e.getY());
+                else performLongClick();
+            }
         });
         pinch = new ScaleGestureDetector(ctx, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override public boolean onScale(ScaleGestureDetector d) {
@@ -98,7 +101,8 @@ final class HudView extends View {
     // Drag moves the map, pinch zooms it, double-tap (or the corner button) makes it fill the
     // whole screen. After a drag the map stays put until the follow button is tapped or Jill
     // goes through a door. Long-press stays the clear-explored-rooms gesture. On the Items page
-    // a tap uses a slot and a drag from one slot onto another combines them.
+    // a tap uses a slot, a drag from one slot onto another combines them and a long-press shows
+    // the item's name.
 
     private final GestureDetector gestures;
     private final ScaleGestureDetector pinch;
@@ -116,6 +120,13 @@ final class HudView extends View {
     private boolean dragging;                     // ... and it has moved: the item follows it
     private float downX, downY, dragX, dragY;
     private int askFrom = -1;                     // the dragged slot of the waiting combine
+    private int doneSlot = -1, doneFrom = -1;     // the slots of the last action the game carried out
+    private long doneTime;
+    private static final long DONE_MS = 700;
+    private int nameSlot = -1, nameId;            // the long-pressed slot, its item and name
+    private String nameText;
+    private long nameTime;
+    private static final long NAME_MS = 2500;
     /** The game asked which rounds to make (gunpowder with the reloading tool): the two slots,
      *  what was in them, the two choices and where they were drawn. */
     private int chooseFrom = -1, chooseTo = -1, chooseIdFrom, chooseIdTo;
@@ -797,6 +808,7 @@ final class HudView extends View {
         float cw = (area.width() - gap * (cols - 1)) / cols;
         float ch = Math.min((area.bottom - top - gap * (rows - 1)) / rows, cw * 0.9f);
         float y0 = top + (area.bottom - top - (ch * rows + gap * (rows - 1))) / 2;
+        long now = SystemClock.uptimeMillis();
         for (int i = 0; i < n; i++) {
             int col = i % cols, row = i / cols;
             RectF cell = new RectF(area.left + col * (cw + gap), y0 + row * (ch + gap), 0, 0);
@@ -808,6 +820,20 @@ final class HudView extends View {
             if (id == 0) fill.setAlpha(110);
             c.drawRoundRect(cell, 1.5f * u, 1.5f * u, fill);
             fill.setAlpha(255);
+            if ((i == doneSlot || i == doneFrom) && now - doneTime < DONE_MS) {   // done: a green flash
+                float k = 1 - (now - doneTime) / (float) DONE_MS;
+                fill.setColor(FINE);
+                fill.setAlpha((int) (70 * k));
+                c.drawRoundRect(cell, 1.5f * u, 1.5f * u, fill);
+                fill.setAlpha(255);
+                stroke.setColor(FINE);
+                stroke.setAlpha((int) (255 * k));
+                stroke.setStrokeWidth(0.8f * u);
+                tmp.set(cell);
+                tmp.inset(0.4f * u, 0.4f * u);
+                c.drawRoundRect(tmp, 1.3f * u, 1.3f * u, stroke);
+                stroke.setAlpha(255);
+            }
             if (id == 0) continue;
             if (i == state.equipSlot && id == state.equipId) {
                 stroke.setColor(CURRENT);
@@ -839,7 +865,6 @@ final class HudView extends View {
                 String hex = String.format("#%02X", id);
                 c.drawText(hex, cell.centerX() - text.measureText(hex) / 2, cell.centerY(), text);
             }
-            long now = SystemClock.uptimeMillis();
             if (i == askSlot) {                              // waiting for the game: pulse
                 float k = 0.5f + 0.5f * (float) Math.sin(now / 90.0);
                 stroke.setColor(PLAYER);
@@ -883,7 +908,43 @@ final class HudView extends View {
                 picture.setAlpha(255);
             }
         }
+        if (!dragging && nameSlot >= 0 && nameSlot < n && slots[nameSlot][0] == nameId && now - nameTime < NAME_MS)
+            drawName(c, area, u, cells.get(nameSlot));
         if (chooseFrom >= 0) drawChooser(c, area, u, slots);
+    }
+
+    /** The long-pressed item's name, on a label over its slot (under it on the top row). */
+    private void drawName(Canvas c, RectF area, float u, RectF cell) {
+        text.setTextSize(4.2f * u);
+        float tw = text.measureText(nameText), th = text.getTextSize(), pad = 1.8f * u;
+        float w = tw + 2 * pad, h = th + 2 * pad;
+        float x = Math.max(area.left, Math.min(cell.centerX() - w / 2, area.right - w));
+        float y = cell.top - h - 1 * u;
+        if (y < area.top) y = cell.bottom + 1 * u;
+        tmp.set(x, y, x + w, y + h);
+        fill.setColor(0xF0101014);
+        c.drawRoundRect(tmp, 1.2f * u, 1.2f * u, fill);
+        stroke.setColor(DIM);
+        stroke.setStrokeWidth(0.3f * u);
+        c.drawRoundRect(tmp, 1.2f * u, 1.2f * u, stroke);
+        text.setColor(TEXT);
+        c.drawText(nameText, x + pad, y + pad + th * 0.85f, text);
+    }
+
+    /** Long-press on a slot: what the game calls the item in it. */
+    private void showName(float x, float y) {
+        GameState s = state;
+        int i = slotAt(x, y);
+        if (s == null || chooseFrom >= 0 || i < 0 || i >= s.slots.length || s.slots[i][0] == 0) return;
+        int id = s.slots[i][0];
+        String name = NativeState.nameOf(id);
+        if (name == null || name.isEmpty()) name = Weapons.isWeapon(id) ? Weapons.name(id) : String.format("#%02X", id);
+        nameSlot = i;
+        nameId = id;
+        nameText = name;
+        nameTime = SystemClock.uptimeMillis();
+        performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+        invalidate();
     }
 
     /** "Make which rounds?": the two the game offers, side by side over the slots. Closes by
@@ -936,6 +997,7 @@ final class HudView extends View {
         if (!(weapon || heal) || (weapon && i == s.equipSlot && id == s.equipId)) return;
         askSeq = NativeState.requestUse(i);
         askSlot = askSeq < 0 ? -1 : i;
+        askFrom = -1;
         askTime = SystemClock.uptimeMillis();
         performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY);
         invalidate();
@@ -968,6 +1030,11 @@ final class HudView extends View {
                 chooseItems[0] = state.actOption1;
                 chooseItems[1] = state.actOption2;
             }
+            if (r == GameState.ACT_DONE) {
+                doneSlot = askSlot;
+                doneFrom = askFrom;
+                doneTime = now;
+            }
             String why = refusal(r);
             if (why != null) {
                 refusedSlot = askSlot;
@@ -989,6 +1056,7 @@ final class HudView extends View {
             case GameState.ACT_MENU: return "Use menu";
             case GameState.ACT_LOADED: return "Still loaded";
             case GameState.ACT_NOMIX: return "Can't combine";
+            case GameState.ACT_MINES: return "Mines out";
             default: return null;
         }
     }

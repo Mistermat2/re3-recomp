@@ -18,6 +18,18 @@ final class NativeState {
      *  dst). choice answers GameState.ACT_CHOOSE: 0 not asked yet, 1 the first item, 2 the second. */
     static native int combine(int src, int dst, int choice);
 
+    /** The game's own name for an item (as its status screen shows it), or null. */
+    static native String itemName(int item);
+
+    /** {@link #itemName}, or null when the game library isn't loaded. */
+    static String nameOf(int item) {
+        try {
+            return itemName(item);
+        } catch (UnsatisfiedLinkError e) {
+            return null;
+        }
+    }
+
     /** {@link #combine}, or -1 when the game library isn't loaded. */
     static int requestCombine(int src, int dst, int choice) {
         try {
