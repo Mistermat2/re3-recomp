@@ -1,8 +1,8 @@
 diff --git a/runtime/win32hle/d3d.c b/runtime/win32hle/d3d.c
-index 57c65bb..e8ed170 100644
+index 57c65bb..3d90bf3 100644
 --- a/runtime/win32hle/d3d.c
 +++ b/runtime/win32hle/d3d.c
-@@ -478,8 +478,12 @@ static void dv_EndScene(void) {
+@@ -478,8 +478,31 @@ static void dv_EndScene(void) {
          frames++;
          if (!t0) t0 = now, tris0 = d->tris;
          else if (now - t0 >= 5000) {
@@ -13,12 +13,31 @@ index 57c65bb..e8ed170 100644
 +            fprintf(stderr, "[d3d] %.1f scenes/s, %u triangles a scene; a scene: %.1f ms remaking %.2f textures, %.1f ms drawing in %.1f flushes\n",
 +                    frames * 1000.0 / (now - t0), frames ? (d->tris - tris0) / frames : 0,
 +                    g_prof_tex_ms / frames, (double)g_prof_tex_n / frames, g_prof_flush_ms / frames, (double)g_prof_flush_n / frames);
++            extern unsigned long long g_prof_px_fast, g_prof_px_slow[64];
++            unsigned long long slow = 0;
++            int top[3] = { -1, -1, -1 };
++            for (int i = 0; i < 64; i++) {
++                slow += g_prof_px_slow[i];
++                for (int j = 0; j < 3; j++)
++                    if (top[j] < 0 || g_prof_px_slow[i] > g_prof_px_slow[top[j]]) {
++                        for (int k = 2; k > j; k--) top[k] = top[k - 1];
++                        top[j] = i;
++                        break;
++                    }
++            }
++            fprintf(stderr, "[d3d] pixels a scene: %.0f fast, %.0f slow (why: 1 target; most: %d %.0f%%, %d %.0f%%, %d %.0f%%)\n",
++                    (double)g_prof_px_fast / frames, (double)slow / frames,
++                    top[0], slow ? 100.0 * (double)g_prof_px_slow[top[0]] / (double)slow : 0,
++                    top[1], slow ? 100.0 * (double)g_prof_px_slow[top[1]] / (double)slow : 0,
++                    top[2], slow ? 100.0 * (double)g_prof_px_slow[top[2]] / (double)slow : 0);
++            g_prof_px_fast = 0;
++            memset(g_prof_px_slow, 0, sizeof g_prof_px_slow);
 +            g_prof_tex_ms = g_prof_flush_ms = 0, g_prof_tex_n = g_prof_flush_n = 0;
              t0 = now, frames = 0, tris0 = d->tris;
          }
      }
 diff --git a/runtime/win32hle/d3d_raster.c b/runtime/win32hle/d3d_raster.c
-index 86c5312..8b8daad 100644
+index 86c5312..b6811fa 100644
 --- a/runtime/win32hle/d3d_raster.c
 +++ b/runtime/win32hle/d3d_raster.c
 @@ -70,7 +70,10 @@ uint32_t d3d_pack(const surf_t *s, float r, float g, float b, float a) {
@@ -59,7 +78,167 @@ index 86c5312..8b8daad 100644
      size_t n = (size_t)t->w * (size_t)t->h;
      if (t->argb && (t->argb_w != t->w || t->argb_h != t->h)) {   /* resized (SetSurfaceDesc): a new cache */
          free(t->argb), free(t->keyed);
-@@ -282,15 +296,26 @@ void d3d_raster_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b,
+@@ -265,6 +279,159 @@ static inline float edge(float ax, float ay, float bx, float by, float px, float
+     return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+ }
+ 
++/* ---- the fast path ----
++ * shade() for the common target, a 32-bit XRGB surface: the same steps
++ * (depth, texture and colour key, the stage's colour and alpha operations,
++ * alpha test, specular, fog, blending), in 0..255 with the choices made once a
++ * triangle, the texture read as integers and the pixel stored as is. The
++ * result is shade()'s to within a step of rounding. Other targets go through
++ * shade(). HLE_D3DFPS counts which way each pixel went, and why. */
++enum { WHY_TARGET = 1 };
++typedef struct { int ok, why, tex_col, tex_alpha, need_alpha, need_t; float tf[4]; } fast_t;
++unsigned long long g_prof_px_fast, g_prof_px_slow[64];
++
++static void fast_of(const rstate_t *st, fast_t *f) {
++    memset(f, 0, sizeof *f);
++    const surf_t *t = st->target;
++    const rfmt_t *m = &st->tfmt;
++    if (!t || t->bpp != 32 || m->mask[0] != 0xFF0000u || m->mask[1] != 0xFF00u || m->mask[2] != 0xFFu || m->bits[3])
++        f->why |= WHY_TARGET;
++    if (f->why) return;
++    f->tex_col = st->tex && st->colorop != 1;            /* else the diffuse colour, as shade() */
++    f->tex_alpha = st->tex && st->alphaop != 1;
++    f->need_alpha = st->blend || st->alphatest;          /* the target keeps none */
++    f->need_t = st->tex != NULL;                         /* shade() samples it for the key either way */
++    for (int i = 0; i < 4; i++) f->tf[i] = st->tfactor[i] * 255.f;
++    f->ok = 1;
++}
++/* The texel at (u, v) as ARGB, as sample() finds it; *keyed as sample() sets it. */
++static inline uint32_t fast_texel(const rstate_t *st, float u, float v, int *keyed) {
++    const surf_t *t = st->tex;
++    int w = t->w, h = t->h;
++    const uint32_t *px = t->argb;
++    const uint8_t *kk = t->keyed;
++    if (!st->bilinear) {
++        int ix = (int)floorf(u * (float)w), iy = (int)floorf(v * (float)h);
++        if (st->wrap_u) { ix %= w; if (ix < 0) ix += w; } else ix = ix < 0 ? 0 : ix >= w ? w - 1 : ix;
++        if (st->wrap_v) { iy %= h; if (iy < 0) iy += h; } else iy = iy < 0 ? 0 : iy >= h ? h - 1 : iy;
++        size_t i = (size_t)iy * (size_t)w + (size_t)ix;
++        *keyed = kk[i];
++        return px[i];
++    }
++    float x = u * (float)w - 0.5f, y = v * (float)h - 0.5f;
++    int x0 = (int)floorf(x), y0 = (int)floorf(y);
++    int fx = (int)((x - (float)x0) * 256.f), fy = (int)((y - (float)y0) * 256.f);
++    int xa = x0, xb = x0 + 1, ya = y0, yb = y0 + 1;
++    if (st->wrap_u) { xa %= w; if (xa < 0) xa += w; xb %= w; if (xb < 0) xb += w; }
++    else { xa = xa < 0 ? 0 : xa >= w ? w - 1 : xa; xb = xb < 0 ? 0 : xb >= w ? w - 1 : xb; }
++    if (st->wrap_v) { ya %= h; if (ya < 0) ya += h; yb %= h; if (yb < 0) yb += h; }
++    else { ya = ya < 0 ? 0 : ya >= h ? h - 1 : ya; yb = yb < 0 ? 0 : yb >= h ? h - 1 : yb; }
++    size_t id[4] = { (size_t)ya * (size_t)w + (size_t)xa, (size_t)ya * (size_t)w + (size_t)xb,
++                     (size_t)yb * (size_t)w + (size_t)xa, (size_t)yb * (size_t)w + (size_t)xb };
++    uint32_t wgt[4] = { (uint32_t)((256 - fx) * (256 - fy)), (uint32_t)(fx * (256 - fy)), (uint32_t)((256 - fx) * fy), (uint32_t)(fx * fy) };
++    uint32_t r = 0, g = 0, b = 0, a = 0, kw = 0;
++    for (int k = 0; k < 4; k++) {
++        if (kk[id[k]] && st->colorkey) { kw += wgt[k]; continue; }   /* transparent black */
++        uint32_t c = px[id[k]], q = wgt[k];
++        r += ((c >> 16) & 0xFF) * q, g += ((c >> 8) & 0xFF) * q, b += (c & 0xFF) * q, a += (c >> 24) * q;
++    }
++    *keyed = kw > 32768;
++    return ((a + 32768) >> 16) << 24 | ((r + 32768) >> 16) << 16 | ((g + 32768) >> 16) << 8 | ((b + 32768) >> 16);
++}
++/* arg() in 0..255: 0 diffuse, 1 current (the diffuse, at stage 0), 2 texture, 3 tfactor; 0x10 complement, 0x20 alpha. */
++static inline void fast_arg(int a, const float tex[4], const float dif[4], const float tf[4], float out[4]) {
++    const float *src = (a & 0xF) == 2 ? tex : (a & 0xF) == 3 ? tf : dif;
++    out[0] = src[0], out[1] = src[1], out[2] = src[2], out[3] = src[3];
++    if (a & 0x20) out[0] = out[1] = out[2] = out[3];
++    if (a & 0x10) for (int i = 0; i < 4; i++) out[i] = 255.f - out[i];
++}
++/* op1() in 0..255. */
++static inline float fast_op(int op, float a, float b) {
++    switch (op) {
++    case 2: return a;
++    case 3: return b;
++    case 4: return a * b * (1 / 255.f);
++    case 5: { float r = a * b * (2 / 255.f); return r > 255.f ? 255.f : r; }
++    case 6: { float r = a * b * (4 / 255.f); return r > 255.f ? 255.f : r; }
++    case 7: { float r = a + b; return r > 255.f ? 255.f : r; }
++    case 8: { float r = a + b - 127.5f; return r < 0 ? 0 : r > 255.f ? 255.f : r; }
++    case 10: return a - b < 0 ? 0 : a - b;
++    case 11: { float r = a + b - a * b * (1 / 255.f); return r > 255.f ? 255.f : r; }
++    default: return b;
++    }
++}
++static inline void fast_pixel(const rstate_t *st, const fast_t *f, int x, int y, float z, const float att[12]) {
++    uint32_t *tp = (uint32_t *)(st->target->px + (size_t)y * (size_t)st->target->pitch) + x;
++    uint16_t *zp = NULL;
++    if (st->zbuf && st->zenable) {                       /* as shade() */
++        zp = (uint16_t *)(st->zbuf->px + (size_t)y * (size_t)st->zbuf->pitch) + x;
++        float zv = z < 0 ? 0 : z > 1 ? 1 : z;
++        uint16_t zi = (uint16_t)(zv * 65535.f);
++        if (!cmp(st->zfunc, (float)zi, (float)*zp)) return;
++        if (!st->zwrite) zp = NULL;
++        else z = (float)zi;
++    }
++    float dif[4] = { att[0] * 255.f, att[1] * 255.f, att[2] * 255.f, att[3] * 255.f }, tex[4] = { 255.f, 255.f, 255.f, 255.f }, col[4];
++    if (f->need_t) {
++        int keyed;
++        uint32_t c = fast_texel(st, att[8], att[9], &keyed);
++        if (keyed && st->colorkey) return;
++        tex[0] = (float)((c >> 16) & 0xFF), tex[1] = (float)((c >> 8) & 0xFF), tex[2] = (float)(c & 0xFF), tex[3] = (float)(c >> 24);
++    }
++    float a1[4], a2[4];
++    if (f->tex_col) {
++        if (st->colorop == 2 && !(st->colorarg1 & 0x30)) {   /* SELECTARG1, the usual: no copies */
++            const float *s = (st->colorarg1 & 0xF) == 2 ? tex : (st->colorarg1 & 0xF) == 3 ? f->tf : dif;
++            col[0] = s[0], col[1] = s[1], col[2] = s[2];
++        } else if (st->colorop == 4 && !((st->colorarg1 | st->colorarg2) & 0x30)) {   /* MODULATE */
++            const float *s = (st->colorarg1 & 0xF) == 2 ? tex : (st->colorarg1 & 0xF) == 3 ? f->tf : dif;
++            const float *u = (st->colorarg2 & 0xF) == 2 ? tex : (st->colorarg2 & 0xF) == 3 ? f->tf : dif;
++            for (int i = 0; i < 3; i++) col[i] = s[i] * u[i] * (1 / 255.f);
++        } else {
++            fast_arg(st->colorarg1, tex, dif, f->tf, a1);
++            fast_arg(st->colorarg2, tex, dif, f->tf, a2);
++            for (int i = 0; i < 3; i++) col[i] = fast_op(st->colorop, a1[i], a2[i]);
++        }
++    } else {
++        col[0] = dif[0], col[1] = dif[1], col[2] = dif[2];
++    }
++    if (!f->need_alpha) {
++        col[3] = 0;
++    } else if (f->tex_alpha) {
++        fast_arg(st->alphaarg1, tex, dif, f->tf, a1);
++        fast_arg(st->alphaarg2, tex, dif, f->tf, a2);
++        col[3] = fast_op(st->alphaop, a1[3], a2[3]);
++    } else {
++        col[3] = dif[3];
++    }
++    if (st->alphatest && !cmp(st->alphafunc, col[3], st->alpharef)) return;
++    if (st->specular) for (int i = 0; i < 3; i++) { col[i] += att[4 + i] * 255.f; if (col[i] > 255.f) col[i] = 255.f; }
++    if (st->fog) {
++        float g = att[7] < 0 ? 0 : att[7] > 1 ? 1 : att[7];
++        col[0] = col[0] * g + st->fog_r * 255.f * (1 - g);
++        col[1] = col[1] * g + st->fog_g * 255.f * (1 - g);
++        col[2] = col[2] * g + st->fog_b * 255.f * (1 - g);
++    }
++    if (st->blend) {                                     /* factor() wants 0..1 */
++        uint32_t dv = *tp;
++        float s[4] = { col[0] * (1 / 255.f), col[1] * (1 / 255.f), col[2] * (1 / 255.f), col[3] * (1 / 255.f) };
++        float d[4] = { (float)((dv >> 16) & 0xFF) * (1 / 255.f), (float)((dv >> 8) & 0xFF) * (1 / 255.f), (float)(dv & 0xFF) * (1 / 255.f), 1.f };
++        float sf[4], df[4];
++        factor(st->srcblend, s, d, sf);
++        factor(st->dstblend, s, d, df);
++        if (st->srcblend == 12) for (int i = 0; i < 4; i++) df[i] = 1 - s[3];   /* BOTHSRCALPHA */
++        if (st->srcblend == 13) for (int i = 0; i < 4; i++) df[i] = s[3];
++        for (int i = 0; i < 3; i++) col[i] = (s[i] * sf[i] + d[i] * df[i]) * 255.f;
++    }
++    uint32_t v = 0;
++    for (int i = 0; i < 3; i++) {
++        float c = col[i] < 0 ? 0 : col[i] > 255.f ? 255.f : col[i];
++        v |= (uint32_t)(c + 0.5f) << (16 - 8 * i);
++    }
++    *tp = v;
++    if (zp) *zp = (uint16_t)z;
++}
++
+ void d3d_raster_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b, const rvert_t *c) {
+     float area = edge(a->x, a->y, b->x, b->y, c->x, c->y);
+     if (area == 0 || !isfinite(area)) return;
+@@ -282,17 +449,31 @@ void d3d_raster_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b,
      if (y1 > st->clip_b) y1 = st->clip_b;
      if (x0 >= x1 || y0 >= y1) return;
      /* What is interpolated, each divided by w (times rhw) so it is linear in
@@ -88,8 +267,13 @@ index 86c5312..8b8daad 100644
 +        if (affine) rhw[i] = 1.0f;
      }
      float inv = 1.0f / area;
++    fast_t fast;
++    fast_of(st, &fast);
++    unsigned long long npx = 0;
      /* Top-left fill rule: an edge's own pixels belong to it when it is a top
-@@ -302,20 +327,58 @@ void d3d_raster_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b,
+      * or a left edge; elsewhere a pixel exactly on it is skipped. */
+     float bias[3];
+@@ -302,22 +483,65 @@ void d3d_raster_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b,
          int topleft = (dy < 0) || (dy == 0 && dx > 0);
          bias[i] = topleft ? 0 : -1e-6f;
      }
@@ -135,6 +319,7 @@ index 86c5312..8b8daad 100644
 +        if (sx0 < x0) sx0 = x0;
 +        if (sx1 > x1) sx1 = x1;
 +        if (sx0 >= sx1) continue;
++        npx += (unsigned)(sx1 - sx0);
 +        float skip = (float)(sx0 - x0);
 +        float w0 = w[0] + e0dx * skip, w1 = w[1] + e1dx * skip, w2 = w[2] + e2dx * skip;
 +        float b0 = w0 * inv, b1 = w1 * inv, b2 = w2 * inv;
@@ -152,19 +337,26 @@ index 86c5312..8b8daad 100644
 +                    float rq = q != 0 ? 1.0f / q : 0;
 +                    for (int n = 0; n < nuse; n++) out[use[n]] = av[use[n]] * rq;
 +                }
-+                shade(st, x, y, w0 * az + w1 * bz + w2 * cz, out);   /* z exact, as the depth test wants */
++                float z = w0 * az + w1 * bz + w2 * cz;   /* z exact, as the depth test wants */
++                if (fast.ok) fast_pixel(st, &fast, x, y, z, out);
++                else shade(st, x, y, z, out);
 +            }
 +            w0 += e0dx, w1 += e1dx, w2 += e2dx, q += qdx;
 +            for (int n = 0; n < nuse; n++) av[use[n]] += adx[use[n]];
          }
      }
++    if (fast.ok) __atomic_fetch_add(&g_prof_px_fast, npx, __ATOMIC_RELAXED);
++    else __atomic_fetch_add(&g_prof_px_slow[fast.why & 63], npx, __ATOMIC_RELAXED);
  }
-@@ -350,11 +413,15 @@ static int g_ncmd, g_cap_cmd, g_nstate, g_cap_state;
+ 
+ void d3d_raster_line(const rstate_t *st, const rvert_t *a, const rvert_t *b) {
+@@ -350,11 +574,16 @@ static int g_ncmd, g_cap_cmd, g_nstate, g_cap_state;
  
  static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
  static pthread_cond_t g_go = PTHREAD_COND_INITIALIZER, g_done = PTHREAD_COND_INITIALIZER;
 -static int g_nthreads, g_job, g_pending, g_top, g_height;
 +static int g_nthreads, g_job, g_pending, g_top, g_height, g_nbands;
++static int g_caller_draws = 1;                           /* 0: only the pool draws (it is on the fast cores) */
 +static int g_next;                                       /* the next strip to draw, taken atomically */
  
 -static void run_band(int band) {
@@ -179,7 +371,7 @@ index 86c5312..8b8daad 100644
      rstate_t st;
      int last = -1;
      for (int i = 0; i < g_ncmd; i++) {
-@@ -370,14 +437,24 @@ static void run_band(int band) {
+@@ -370,14 +599,55 @@ static void run_band(int band) {
          else d3d_raster_triangle(&st, &c->v[0], &c->v[1], &c->v[2]);
      }
  }
@@ -192,8 +384,39 @@ index 86c5312..8b8daad 100644
 +        run_rows(y0, y1);
 +    }
 +}
++#if defined(__linux__) && !defined(__EMSCRIPTEN__)
++#include <sched.h>
++#include <stdio.h>
++static cpu_set_t g_fast_cpus;
++/* The cores worth drawing on: those at least 3/4 as fast as the fastest. A
++ * phone's small cores draw a pixel 7 to 10 times slower than its big ones
++ * (the Thor's: 150-340 ns against 14-44): they add little to a frame, hold it
++ * up when one of them has the last strip, and spend power and heat on it.
++ * 0 when the speeds can't be read or every core is alike. */
++static int fast_cpus(void) {
++    long n = sysconf(_SC_NPROCESSORS_CONF), f[64], top = 0;
++    if (n < 2 || n > 64) return 0;
++    for (long i = 0; i < n; i++) {
++        char path[96];
++        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", i);
++        FILE *fp = fopen(path, "r");
++        f[i] = 0;
++        if (fp) { if (fscanf(fp, "%ld", &f[i]) != 1) f[i] = 0; fclose(fp); }
++        if (f[i] > top) top = f[i];
++    }
++    if (top <= 0) return 0;
++    int k = 0;
++    CPU_ZERO(&g_fast_cpus);
++    for (long i = 0; i < n; i++)
++        if (f[i] * 4 >= top * 3) { CPU_SET((int)i, &g_fast_cpus); k++; }
++    return k < n ? k : 0;
++}
++#endif
  static void *worker(void *arg) {
 -    int band = (int)(intptr_t)arg, seen = 0;
++#if defined(__linux__) && !defined(__EMSCRIPTEN__)
++    if (!g_caller_draws) sched_setaffinity(0, sizeof g_fast_cpus, &g_fast_cpus);
++#endif
 +    (void)arg;
 +    int seen = 0;
      for (;;) {
@@ -206,7 +429,22 @@ index 86c5312..8b8daad 100644
          pthread_mutex_lock(&g_mu);
          if (--g_pending == 0) pthread_cond_signal(&g_done);
          pthread_mutex_unlock(&g_mu);
-@@ -431,6 +508,7 @@ void d3d_raster_submit_line(const rstate_t *st, const rvert_t *a, const rvert_t
+@@ -396,6 +666,14 @@ static void pool(void) {
+     if (n < 1) n = 1;
+     if (n > 16) n = 16;
+     g_nthreads = (int)n - 1;                             /* the caller draws a band too */
++#if defined(__linux__) && !defined(__EMSCRIPTEN__)
++    int k;
++    if (!e && (k = fast_cpus()) > 1) {                   /* a thread on each fast core; the caller waits */
++        if (k > 16) k = 16;
++        g_nthreads = k, g_caller_draws = 0;
++    }
++    fprintf(stderr, "[d3d] drawing on %d threads%s\n", g_nthreads + g_caller_draws, g_caller_draws ? "" : ", the faster cores");
++#endif
+     for (int i = 0; i < g_nthreads; i++) {
+         pthread_t t;
+         pthread_create(&t, NULL, worker, (void *)(intptr_t)(i + 1));
+@@ -431,6 +709,7 @@ void d3d_raster_submit_line(const rstate_t *st, const rvert_t *a, const rvert_t
  }
  void d3d_raster_flush(void) {
      if (!g_ncmd) return;
@@ -214,7 +452,7 @@ index 86c5312..8b8daad 100644
      pool();
      int top = 1 << 30, bottom = 0;
      for (int i = 0; i < g_nstate; i++) {
-@@ -438,21 +516,21 @@ void d3d_raster_flush(void) {
+@@ -438,21 +717,21 @@ void d3d_raster_flush(void) {
          if (g_states[i].clip_b > bottom) bottom = g_states[i].clip_b;
      }
      g_top = top, g_height = bottom > top ? bottom - top : 0;
@@ -228,7 +466,7 @@ index 86c5312..8b8daad 100644
          pthread_cond_broadcast(&g_go);
          pthread_mutex_unlock(&g_mu);
 -        run_band(0);
-+        run_strips();                                    /* the caller draws strips too */
++        if (g_caller_draws) run_strips();                /* the caller draws strips too */
          pthread_mutex_lock(&g_mu);
          while (g_pending) pthread_cond_wait(&g_done, &g_mu);
          pthread_mutex_unlock(&g_mu);
