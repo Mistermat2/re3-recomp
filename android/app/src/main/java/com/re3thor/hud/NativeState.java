@@ -10,6 +10,31 @@ final class NativeState {
     /** The game's heartbeat tables (re3_hud.c): 6 x 6 colour bytes, then 6 x 148 waveform bytes. */
     static native byte[] heartbeat();
 
+    /** Asks the game to use what is in an inventory slot (equip a weapon, use a healing item),
+     *  between two frames (re3_hud.c); returns the request's number, reported back in GameState.act. */
+    static native int use(int slot);
+
+    /** Asks the game to combine the item in slot src with the one in slot dst (src dragged onto dst). */
+    static native int combine(int src, int dst);
+
+    /** {@link #combine}, or -1 when the game library isn't loaded. */
+    static int requestCombine(int src, int dst) {
+        try {
+            return combine(src, dst);
+        } catch (UnsatisfiedLinkError e) {
+            return -1;
+        }
+    }
+
+    /** {@link #use}, or -1 when the game library isn't loaded. */
+    static int requestUse(int slot) {
+        try {
+            return use(slot);
+        } catch (UnsatisfiedLinkError e) {
+            return -1;
+        }
+    }
+
     /** The heartbeat tables, or null before the game has booted. */
     static byte[] readHeartbeat() {
         try {

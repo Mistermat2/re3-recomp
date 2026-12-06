@@ -16,6 +16,7 @@ import android.view.GestureDetector;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
+import android.view.ViewConfiguration;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -73,7 +74,7 @@ final class HudView extends View {
         gestures = new GestureDetector(ctx, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onDown(MotionEvent e) { return true; }
             @Override public boolean onScroll(MotionEvent a, MotionEvent b, float dx, float dy) {
-                if (!pinch.isInProgress()) pan(dx, dy);
+                if (!pinch.isInProgress() && !items) pan(dx, dy);
                 return true;
             }
             @Override public boolean onSingleTapUp(MotionEvent e) { button(e); return true; }
@@ -81,44 +82,118 @@ final class HudView extends View {
                 if (!button(e)) { big = !big; invalidate(); }
                 return true;
             }
-            @Override public void onLongPress(MotionEvent e) { performLongClick(); }
+            @Override public void onLongPress(MotionEvent e) { if (!items) performLongClick(); }
         });
         pinch = new ScaleGestureDetector(ctx, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override public boolean onScale(ScaleGestureDetector d) {
-                zoomBy(d.getScaleFactor(), d.getFocusX(), d.getFocusY());
+                if (!items) zoomBy(d.getScaleFactor(), d.getFocusX(), d.getFocusY());
                 return true;
             }
         });
         pinch.setQuickScaleEnabled(false);
+        slop = ViewConfiguration.get(ctx).getScaledTouchSlop();
     }
 
     // ---------------------------------------------------------------- touch
     // Drag moves the map, pinch zooms it, double-tap (or the corner button) makes it fill the
     // whole screen. After a drag the map stays put until the follow button is tapped or Jill
-    // goes through a door. Long-press stays the clear-explored-rooms gesture.
+    // goes through a door. Long-press stays the clear-explored-rooms gesture. On the Items page
+    // a tap uses a slot and a drag from one slot onto another combines them.
 
     private final GestureDetector gestures;
     private final ScaleGestureDetector pinch;
     private boolean big;                          // map over the whole screen, status strip hidden
+    private boolean items;                        // the inventory page instead of the map
+    /** Inventory cells as last drawn, by slot; a tap on a weapon asks the game to equip it. */
+    private final List<RectF> cells = new ArrayList<>();
+    private int askSlot = -1, askSeq = -1;        // the equip request waiting for the game
+    private long askTime, refusedTime;            // when it was sent; when the game said not now
+    private int refusedSlot = -1;
+    private String refusedText;
+    private static final long ASK_MS = 1500, REFUSED_MS = 1200;
+    private final float slop;
+    private int dragSlot = -1;                    // the slot under the finger since it went down
+    private boolean dragging;                     // ... and it has moved: the item follows it
+    private float downX, downY, dragX, dragY;
     private boolean follow = true;                // centred on Jill
     private float zoom = 1;                       // times the automatic scale
     private float viewX, viewY;                   // map centre (map units) while not following
     private float drawnScale = 1, drawnX, drawnY; // the last frame's transform
     private boolean flipY;                        // room-outline map: z grows upward
     private String lastRoom;
-    private final RectF mapArea = new RectF(), bigButton = new RectF(), followButton = new RectF();
+    private final RectF mapArea = new RectF(), bigButton = new RectF(), followButton = new RectF(),
+            itemsButton = new RectF();
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        if (items && dragTouch(e)) return true;
         pinch.onTouchEvent(e);
         gestures.onTouchEvent(e);
         return true;
+    }
+
+    /** Dragging an item on the Items page; true while it is the drag's (the other gestures
+     *  then see a cancel, so a drag is never also a tap). */
+    private boolean dragTouch(MotionEvent e) {
+        float x = e.getX(), y = e.getY();
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN: {
+                int i = slotAt(x, y);
+                GameState s = state;
+                dragSlot = s != null && i >= 0 && i < s.slots.length && s.slots[i][0] != 0 ? i : -1;
+                dragging = false;
+                downX = x;
+                downY = y;
+                return false;
+            }
+            case MotionEvent.ACTION_MOVE:
+                if (dragSlot < 0) return false;
+                if (!dragging && Math.hypot(x - downX, y - downY) > slop) {
+                    dragging = true;
+                    MotionEvent c = MotionEvent.obtain(e);
+                    c.setAction(MotionEvent.ACTION_CANCEL);
+                    gestures.onTouchEvent(c);
+                    pinch.onTouchEvent(c);
+                    c.recycle();
+                }
+                if (dragging) { dragX = x; dragY = y; invalidate(); }
+                return dragging;
+            case MotionEvent.ACTION_UP: {
+                boolean was = dragging;
+                int from = dragSlot, to = slotAt(x, y);
+                dragging = false;
+                dragSlot = -1;
+                if (was) {
+                    if (to >= 0 && to != from) combineSlots(from, to);
+                    invalidate();
+                }
+                return was;
+            }
+            case MotionEvent.ACTION_CANCEL:
+            case MotionEvent.ACTION_POINTER_DOWN: {
+                boolean was = dragging;
+                dragging = false;
+                dragSlot = -1;
+                invalidate();
+                return was;
+            }
+            default:
+                return dragging;
+        }
+    }
+
+    private int slotAt(float x, float y) {
+        for (int i = 0; i < cells.size(); i++) if (cells.get(i).contains(x, y)) return i;
+        return -1;
     }
 
     /** Runs the button under the tap, if there is one. */
     private boolean button(MotionEvent e) {
         float x = e.getX(), y = e.getY();
         if (bigButton.contains(x, y)) { big = !big; invalidate(); return true; }
+        if (itemsButton.contains(x, y)) { items = !items; invalidate(); return true; }
+        if (items) for (int i = 0; i < cells.size(); i++)
+            if (cells.get(i).contains(x, y)) { tapSlot(i); return true; }
         if (followButton.contains(x, y)) { follow = true; invalidate(); return true; }
         return false;
     }
@@ -159,7 +234,8 @@ final class HudView extends View {
                 c.drawLine(x, y, x, y + sy * k, stroke);
             }
         }
-        if (follow) { followButton.setEmpty(); return; }
+        drawItemsButton(c, area, u);
+        if (follow || items) { followButton.setEmpty(); return; }
         followButton.set(bigButton.left - gap - s, bigButton.top, bigButton.left - gap, bigButton.bottom);
         buttonBack(c, followButton);
         float cx = followButton.centerX(), cy = followButton.centerY(), r = s * 0.2f;
@@ -171,6 +247,34 @@ final class HudView extends View {
         c.drawLine(cx, cy + r * 0.6f, cx, cy + r * 1.6f, stroke);
         fill.setColor(PLAYER);
         c.drawCircle(cx, cy, r * 0.35f, fill);
+    }
+
+    /** Top-left corner: switches between the map and the inventory. Shows the page it opens:
+     *  four item cells on the map page, a folded map on the inventory page. */
+    private void drawItemsButton(Canvas c, RectF area, float u) {
+        if (state == null || !state.inPlay()) { itemsButton.setEmpty(); return; }
+        float s = 7 * u, gap = 1.5f * u;
+        itemsButton.set(area.left + gap, area.top + gap, area.left + gap + s, area.top + gap + s);
+        buttonBack(c, itemsButton);
+        stroke.setColor(TEXT);
+        stroke.setStrokeWidth(0.5f * u);
+        float cx = itemsButton.centerX(), cy = itemsButton.centerY(), d = s * 0.27f;
+        if (!items) {
+            float k = d * 0.85f, g = d * 0.15f;
+            for (int sx = -1; sx <= 1; sx += 2) for (int sy = -1; sy <= 1; sy += 2) {
+                float x0 = sx < 0 ? cx - g - k : cx + g, y0 = sy < 0 ? cy - g - k : cy + g;
+                c.drawRoundRect(x0, y0, x0 + k, y0 + k, 0.4f * u, 0.4f * u, stroke);
+            }
+        } else {
+            Path p = new Path();
+            float t = d * 0.75f;
+            p.moveTo(cx - d, cy - t); p.lineTo(cx - d / 3, cy - d); p.lineTo(cx + d / 3, cy - t);
+            p.lineTo(cx + d, cy - d); p.lineTo(cx + d, cy + t); p.lineTo(cx + d / 3, cy + d);
+            p.lineTo(cx - d / 3, cy + t); p.lineTo(cx - d, cy + d); p.close();
+            c.drawPath(p, stroke);
+            c.drawLine(cx - d / 3, cy - d, cx - d / 3, cy + t, stroke);
+            c.drawLine(cx + d / 3, cy - t, cx + d / 3, cy + d, stroke);
+        }
     }
 
     private void buttonBack(Canvas c, RectF r) {
@@ -215,6 +319,7 @@ final class HudView extends View {
         mapArea.set(mapRect);
         bigButton.setEmpty();
         followButton.setEmpty();
+        itemsButton.setEmpty();
         if (state != null && state.inPlay() && !state.roomId().equals(lastRoom)) {
             lastRoom = state.roomId();                       // through a door: follow Jill again
             follow = true;
@@ -224,6 +329,8 @@ final class HudView extends View {
             centered(c, message != null ? message : "Tap to load mapdata.json", mapRect, 4.5f * u, TEXT);
         } else if (state == null || !state.inPlay()) {
             centered(c, connected ? "Waiting for gameplay…" : "Waiting for the game…", mapRect, 4.5f * u, DIM);
+        } else if (items) {
+            drawInventory(c, mapRect, u);
         } else if (gameMap != null && gameMap.links.containsKey(state.roomId())) {
             drawGameMap(c, mapRect, u);
         } else {
@@ -660,6 +767,174 @@ final class HudView extends View {
             if (left > 0) t += "  ·  " + left + (left == 1 ? " item" : " items");
         }
         return t;
+    }
+
+    // ---------------------------------------------------------------- inventory
+    // Jill's slots as the game holds them (8 at first, 10 with the side pack), read-only: the
+    // item's picture, its count where the game keeps one, the equipped weapon outlined.
+
+    private void drawInventory(Canvas c, RectF area, float u) {
+        int[][] slots = state.slots;
+        int n = slots.length;
+        cells.clear();
+        followAsk();
+        if (n == 0) { centered(c, "No inventory", area, 4.5f * u, DIM); return; }
+        int cols = (n + 1) / 2, rows = (n + cols - 1) / cols;
+        float gap = 1.5f * u, top = area.top + 10 * u;          // under the corner buttons
+        float cw = (area.width() - gap * (cols - 1)) / cols;
+        float ch = Math.min((area.bottom - top - gap * (rows - 1)) / rows, cw * 0.9f);
+        float y0 = top + (area.bottom - top - (ch * rows + gap * (rows - 1))) / 2;
+        for (int i = 0; i < n; i++) {
+            int col = i % cols, row = i / cols;
+            RectF cell = new RectF(area.left + col * (cw + gap), y0 + row * (ch + gap), 0, 0);
+            cell.right = cell.left + cw;
+            cell.bottom = cell.top + ch;
+            cells.add(cell);
+            int id = slots[i][0], count = slots[i][1];
+            fill.setColor(PANEL);
+            if (id == 0) fill.setAlpha(110);
+            c.drawRoundRect(cell, 1.5f * u, 1.5f * u, fill);
+            fill.setAlpha(255);
+            if (id == 0) continue;
+            if (i == state.equipSlot && id == state.equipId) {
+                stroke.setColor(CURRENT);
+                stroke.setStrokeWidth(0.6f * u);
+                tmp.set(cell);
+                tmp.inset(0.3f * u, 0.3f * u);
+                c.drawRoundRect(tmp, 1.3f * u, 1.3f * u, stroke);
+            }
+            boolean lifted = dragging && i == dragSlot;
+            if (dragging && i != dragSlot && i == slotAt(dragX, dragY)) {   // where it would drop
+                stroke.setColor(PLAYER);
+                stroke.setStrokeWidth(0.6f * u);
+                tmp.set(cell);
+                tmp.inset(0.3f * u, 0.3f * u);
+                c.drawRoundRect(tmp, 1.3f * u, 1.3f * u, stroke);
+            }
+            Bitmap pic = picture(id);
+            if (pic != null) {
+                RectF space = new RectF(cell.left + 2 * u, cell.top + 2 * u, cell.right - 2 * u, cell.bottom - ch * 0.28f);
+                float k = Math.min(space.width() / pic.getWidth(), space.height() / pic.getHeight());
+                float pw = pic.getWidth() * k, ph = pic.getHeight() * k;
+                tmp.set(space.centerX() - pw / 2, space.centerY() - ph / 2, space.centerX() + pw / 2, space.centerY() + ph / 2);
+                if (lifted) picture.setAlpha(70);
+                c.drawBitmap(pic, null, tmp, picture);
+                picture.setAlpha(255);
+            } else {
+                text.setColor(DIM);
+                text.setTextSize(ch * 0.16f);
+                String hex = String.format("#%02X", id);
+                c.drawText(hex, cell.centerX() - text.measureText(hex) / 2, cell.centerY(), text);
+            }
+            long now = SystemClock.uptimeMillis();
+            if (i == askSlot) {                              // waiting for the game: pulse
+                float k = 0.5f + 0.5f * (float) Math.sin(now / 90.0);
+                stroke.setColor(PLAYER);
+                stroke.setAlpha((int) (90 + 165 * k));
+                stroke.setStrokeWidth(0.6f * u);
+                tmp.set(cell);
+                tmp.inset(0.3f * u, 0.3f * u);
+                c.drawRoundRect(tmp, 1.3f * u, 1.3f * u, stroke);
+                stroke.setAlpha(255);
+            } else if (i == refusedSlot && now - refusedTime < REFUSED_MS) {   // Jill is busy
+                stroke.setColor(DANGER);
+                stroke.setStrokeWidth(0.6f * u);
+                tmp.set(cell);
+                tmp.inset(0.3f * u, 0.3f * u);
+                c.drawRoundRect(tmp, 1.3f * u, 1.3f * u, stroke);
+                text.setTextSize(ch * 0.14f);                       // fitted to the cell, on a dark band
+                float room = cell.width() - 4 * u, tw = text.measureText(refusedText);
+                if (tw > room) { text.setTextSize(text.getTextSize() * room / tw); tw = room; }
+                float th = text.getTextSize();
+                tmp.set(cell.left + 1.2f * u, cell.top + 1.2f * u, cell.left + 2.8f * u + tw, cell.top + 2.6f * u + th);
+                fill.setColor(0xD0000000);
+                c.drawRoundRect(tmp, 0.8f * u, 0.8f * u, fill);
+                text.setColor(DANGER);
+                c.drawText(refusedText, cell.left + 2 * u, cell.top + 1.6f * u + th, text);
+            }
+            if (showsCount(id, count)) {
+                String cs = Integer.toString(count);
+                text.setColor(TEXT);
+                text.setTextSize(ch * 0.22f);
+                c.drawText(cs, cell.right - 2 * u - text.measureText(cs), cell.bottom - 2 * u, text);
+            }
+        }
+        if (dragging && dragSlot < n) {                      // the dragged item under the finger
+            Bitmap pic = picture(slots[dragSlot][0]);
+            if (pic != null) {
+                float k = Math.min(cw * 0.8f / pic.getWidth(), ch * 0.6f / pic.getHeight());
+                float pw = pic.getWidth() * k, ph = pic.getHeight() * k;
+                tmp.set(dragX - pw / 2, dragY - ph / 2, dragX + pw / 2, dragY + ph / 2);
+                picture.setAlpha(220);
+                c.drawBitmap(pic, null, tmp, picture);
+                picture.setAlpha(255);
+            }
+        }
+    }
+
+    /** A tap on a slot: a weapon not already in hand is equipped, a healing item used (the game
+     *  does it between frames, only while Jill is free to); other items do nothing for now.
+     *  Taps while a request is out are ignored, so a double tap can't use two herbs. */
+    private void tapSlot(int i) {
+        GameState s = state;
+        if (s == null || i >= s.slots.length || askSlot >= 0) return;
+        int id = s.slots[i][0];
+        boolean weapon = Weapons.isWeapon(id), heal = id >= 0x20 && id <= 0x2A;
+        if (!(weapon || heal) || (weapon && i == s.equipSlot && id == s.equipId)) return;
+        askSeq = NativeState.requestUse(i);
+        askSlot = askSeq < 0 ? -1 : i;
+        askTime = SystemClock.uptimeMillis();
+        performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+        invalidate();
+    }
+
+    /** An item dragged onto another: the game combines them as the item menu's Combine does
+     *  (reload, merge ammo, mix herbs or parts), or says why not on the slot dropped on. */
+    private void combineSlots(int from, int to) {
+        GameState s = state;
+        if (s == null || askSlot >= 0 || from >= s.slots.length || to >= s.slots.length) return;
+        if (s.slots[from][0] == 0 || s.slots[to][0] == 0) return;
+        askSeq = NativeState.requestCombine(from, to);
+        askSlot = askSeq < 0 ? -1 : to;
+        askTime = SystemClock.uptimeMillis();
+        performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+    }
+
+    /** Follows the game's answer to the waiting request. */
+    private void followAsk() {
+        if (askSlot < 0) return;
+        long now = SystemClock.uptimeMillis();
+        if (state != null && state.actSeq == askSeq) {
+            int r = state.actResult;
+            String why = refusal(r);
+            if (why != null) {
+                refusedSlot = askSlot;
+                refusedTime = now;
+                refusedText = why;
+            }
+            askSlot = -1;
+        } else if (now - askTime > ASK_MS) {
+            askSlot = -1;                                    // no answer: let it go
+        }
+    }
+
+    private static String refusal(int r) {
+        switch (r) {
+            case GameState.ACT_BUSY: return "Not now";
+            case GameState.ACT_NONEED: return "No need";
+            case GameState.ACT_BAD: return "Can't use";
+            case GameState.ACT_FULL: return "Full";
+            case GameState.ACT_MENU: return "Use menu";
+            case GameState.ACT_LOADED: return "Still loaded";
+            case GameState.ACT_NOMIX: return "Can't combine";
+            default: return null;
+        }
+    }
+
+    /** Weapons with ammo and the ammo itself always show their count; other items when they stack. */
+    private static boolean showsCount(int id, int count) {
+        if (Weapons.isWeapon(id)) return Weapons.showsCount(id);
+        return (id >= 0x15 && id <= 0x1F) || count > 1;
     }
 
     // ---------------------------------------------------------------- heartbeat

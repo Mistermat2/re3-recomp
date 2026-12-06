@@ -45,6 +45,8 @@ static void rd(uint32_t va, void *out, size_t n) {
     for (size_t i = 0; i < n; i++) ((uint8_t *)out)[i] = MEM8(va + (uint32_t)i);
 }
 
+static volatile int g_act_result;   /* the tracker's last action (below) */
+
 /* One JSON object in re3hud's format, or {"game":false} before the exe is mapped. */
 static int snapshot(char *out, int cap) {
     if (!g_re3_booted) return snprintf(out, cap, "{\"game\":false}");
@@ -84,7 +86,8 @@ static int snapshot(char *out, int cap) {
     uint32_t sys = (uint32_t)gs[0] | (uint32_t)gs[1] << 8 | (uint32_t)gs[2] << 16 | (uint32_t)gs[3] << 24;
     int pickups = 0;
     for (uint32_t a = A_ITEM_FLG7; a < A_ITEM_FLG8 + ITEM_FLG_LEN; a++) pickups += __builtin_popcount(MEM8(a));
-    len += snprintf(out + len, cap - len, ",\"demo\":%s,\"pickups\":%d}", sys & 0x10000000u ? "true" : "false", pickups);
+    len += snprintf(out + len, cap - len, ",\"demo\":%s,\"pickups\":%d,\"act\":[%d,%d]}",
+                    sys & 0x10000000u ? "true" : "false", pickups, g_act_result >> 4, g_act_result & 15);
     return len;
 }
 
@@ -117,4 +120,256 @@ JNIEXPORT jbyteArray JNICALL Java_com_re3thor_hud_NativeState_heartbeat(JNIEnv *
     jbyteArray a = (*env)->NewByteArray(env, (jsize)sizeof b);
     if (a) (*env)->SetByteArrayRegion(env, a, 0, (jsize)sizeof b, b);
     return a;
+}
+
+/* ---- actions from the tracker ----
+ * A tap on a slot of the Items page. The tracker's thread only queues the request; the game
+ * thread carries it out between frames (re3_actions_poll, from the controller poll in the
+ * message pump, under the machine lock). Only while Jill is under control and not aiming
+ * (routine 1, 0: standing and moving); anything else is refused ("Not now").
+ *
+ * A weapon is equipped the way the room script's equip command does it (0x46BCD0): the
+ * weapon byte in Jill's work (0xA5CC3A, low byte), the inventory's equipped slot and item
+ * (+0x128/+0x129 of the block 0xA623E4 points to, 0xA62164), then 0x452620 and 0x452310 on
+ * Jill's work (the second loads the weapon's model), then 0xA4CFC9 = 1.
+ *
+ * A healing item is used the way the item menu applies it (0x4DA600, its states after the
+ * item's case in the jump table at 0x4DA9C4): cure poison (flag 0x200 at 0xA5CCC6) if the
+ * item does, HP (0xA5CCC0) plus the item's amount up to the maximum (0xA5CCC2), the same
+ * amount added to the healing total at 0xA625FC, then the slot emptied, or for 0x2A its
+ * count less one. An item that would do nothing (full health and nothing to cure) is
+ * refused ("No need"), so a stray tap wastes nothing.
+ *
+ * Two slots are combined (an item dragged onto another) the way the item menu's Combine does
+ * it, without the menu's pictures, sounds and messages: the pair is looked up in the game's
+ * combine table (0x52AF00, read by 0x4DCB50), the menu's first step (0x4DAD10) decides what
+ * moves and how much, its second (0x4DB760) writes the slots. See combine_now. */
+#define A_PLAYER      0xA5CBF4u
+#define A_PL_WEAPON   0xA5CC3Au
+#define A_HP_MAX      0xA5CCC2u
+#define A_HEALED      0xA625FCu
+#define A_INV_PTR     0xA623E4u
+#define A_COMBINE     0x52AF00u   /* 8 bytes an entry: type, a, b, result, amount; a = 0xFF ends it */
+#define A_ITEM_INFO   0x52AC50u   /* 4 bytes an item: kind, stack limit, -, slot flags */
+#define A_UNLOCKS     0xA61F60u   /* bit array, most significant bit first (0x426AB0) */
+enum { ACT_NONE, ACT_DONE, ACT_BAD, ACT_BUSY, ACT_NONEED, ACT_FULL, ACT_MENU, ACT_LOADED, ACT_NOMIX };
+
+static volatile int g_act_req = -1;     /* seq << 16 | second slot (0xFF: none) << 8 | slot, or -1 */
+static volatile int g_act_seq;
+
+/* What a healing item does, from the menu's cases: heal = max HP >> shift (-1: nothing,
+ * -2: can't be used alone), cure = clears poison. 0x20-0x2A. */
+static const struct { int8_t shift; uint8_t cure; } k_heal[11] = {
+    { 0, 0 },  /* 0x20 first aid spray */
+    { 2, 0 },  /* 0x21 green herb */
+    { -1, 1 }, /* 0x22 blue herb */
+    { -2, 0 }, /* 0x23 red herb: only mixed */
+    { 1, 0 },  /* 0x24 */
+    { 2, 1 },  /* 0x25 */
+    { 0, 0 },  /* 0x26 */
+    { 0, 0 },  /* 0x27 */
+    { 1, 1 },  /* 0x28 */
+    { 0, 1 },  /* 0x29 */
+    { 0, 0 },  /* 0x2A: several uses (count) */
+};
+
+static int heal_now(uint32_t inv, int slot, uint8_t item) {
+    uint32_t at = inv + 4u * (uint32_t)slot;
+    int k = item - 0x20, hp = (int16_t)MEM16(A_HP), max = (int16_t)MEM16(A_HP_MAX);
+    if (k_heal[k].shift == -2) return ACT_BAD;
+    if (item == 0x2A && MEM8(at + 1) == 0) return ACT_BAD;
+    int amount = k_heal[k].shift < 0 ? 0 : (max >> k_heal[k].shift) & 0xFF;   /* a byte, as the menu keeps it */
+    int poisoned = (MEM16(A_PFLAGS) & 0x200) != 0;
+    if (!(amount && hp < max) && !(k_heal[k].cure && poisoned)) return ACT_NONEED;
+    fprintf(stderr, "[act] use slot %d item %02X: hp %d/%d +%d%s\n", slot, item, hp, max, amount,
+            k_heal[k].cure && poisoned ? ", poison cured" : "");
+    if (k_heal[k].cure) MEM16(A_PFLAGS) &= 0xFDFFu;
+    int now = hp + amount;
+    MEM16(A_HP) = (uint16_t)(now > max ? max : now);
+    MEM32(A_HEALED) += (uint32_t)amount;
+    if (item == 0x2A) MEM8(at + 1) -= 1;
+    else MEM32(at) = 0;
+    return ACT_DONE;
+}
+
+static int slot_count(void) {
+    int n = MEM8(A_SLOT_COUNT);
+    return n < 8 || n > 10 ? 8 : n;
+}
+
+/* Jill under control and not aiming; else the action is refused ("Not now"). */
+static int jill_free(const char *what, int slot) {
+    uint8_t r0 = MEM8(A_PLAYER + 4), r1 = MEM8(A_PLAYER + 5), r2 = MEM8(A_PLAYER + 6);
+    if (r0 == 1 && r1 == 0) return 1;
+    fprintf(stderr, "[act] %s slot %d refused: routine %02X %02X %02X, state %08X\n",
+            what, slot, r0, r1, r2, MEM32(A_GAME_STATE));
+    return 0;
+}
+
+/* The equip recipe above: the weapon in Jill's hands becomes the item in the slot. */
+static void equip(uint32_t inv, int slot, uint8_t item) {
+    MEM16(A_PL_WEAPON) = (uint16_t)((MEM16(A_PL_WEAPON) & 0xFF00u) | item);
+    MEM8(inv + 0x128) = (uint8_t)slot;
+    MEM8(inv + 0x129) = item;
+    uint32_t pl = A_PLAYER;
+    hle_call_guest(0x452620u, 1, &pl);
+    hle_call_guest(0x452310u, 1, &pl);
+    MEM8(0xA4CFC9u) = 1;
+}
+
+static int use_now(int slot) {
+    uint32_t inv = MEM32(A_INV_PTR);
+    int n = slot_count();
+    if (inv != A_SLOTS || slot < 0 || slot >= n) return ACT_BAD;
+    uint8_t item = MEM8(inv + 4u * (uint32_t)slot);
+    int weapon = item >= 0x01 && item <= 0x14, heal = item >= 0x20 && item <= 0x2A;
+    if (!weapon && !heal) return ACT_BAD;
+    if (weapon && MEM8(inv + 0x128) == slot && MEM8(inv + 0x129) == item) return ACT_DONE;
+    if (!jill_free("use", slot)) return ACT_BUSY;
+    if (heal) return heal_now(inv, slot, item);
+    fprintf(stderr, "[act] equip slot %d item %02X\n", slot, item);
+    equip(inv, slot, item);
+    return ACT_DONE;
+}
+
+/* ---- combining ----
+ * Slots are 4 bytes: item, count, a flags word (low byte from the item's info, & 3 == 3 for
+ * a weapon with unlimited ammo; high byte kept). Table types, as 0x4DAD10 runs them, with A
+ * the slot holding the entry's first item (the weapon; for a pair of the same item, the slot
+ * dropped on) and B the other:
+ *   0  reload / merge a stack: B's count into A up to A's stack limit ("Full" when none fits)
+ *   1  mix (herbs, gunpowder, parts): B emptied, A becomes the result with the entry's count
+ *   3  load the other kind of rounds (normal / enhanced): only into an empty weapon ("Still
+ *      loaded"), which becomes the entry's result, B's count added as in 0
+ *   4  grenade launcher rounds: an empty launcher takes B; a loaded one swaps, its rounds
+ *      going back to B as the entry's amount item
+ *   2, 5  gunpowder with the reloading tool or grenade rounds: the menu asks which rounds to
+ *      make and scales the yield (0x4DAA70, 0x4DAF1C): "Use menu"
+ *   6  0x6E on a weapon: not handled; nor the mine thrower's reload (0x4DAA70 does more): "Use menu"
+ * The menu's second step (0x4DB760, its cases by 0x64 below as K_*) writes the slots; when the
+ * weapon in hand changes kind, it is equipped again as the status screen does on closing. */
+enum { K_MIX, K_ALL, K_PART, K_SWAP = 5, K_UNLOAD = 7 };
+
+static uint32_t combine_entry(uint8_t x, uint8_t y) {
+    for (uint32_t e = A_COMBINE; e < A_COMBINE + 8u * 256 && MEM8(e + 1) != 0xFF; e += 8)
+        if ((MEM8(e + 1) == x && MEM8(e + 2) == y) || (MEM8(e + 1) == y && MEM8(e + 2) == x)) return e;
+    return 0;
+}
+
+static uint16_t info_flags(uint8_t item) { return MEM8(A_ITEM_INFO + 4u * item + 3); }
+
+/* The rounds an emptied weapon gives back (0x4DBC0B's table): normal or enhanced. */
+static uint8_t unload_rounds(uint8_t weapon, uint8_t keep) {
+    switch (weapon) {
+    case 0x02: case 0x03: return 0x15;
+    case 0x04: return 0x17;
+    case 0x11: case 0x12: return 0x1E;
+    case 0x13: return 0x1F;
+    default: return keep;
+    }
+}
+
+static int combine_now(int src, int dst) {
+    uint32_t inv = MEM32(A_INV_PTR);
+    int n = slot_count();
+    if (inv != A_SLOTS || src < 0 || src >= n || dst < 0 || dst >= n || src == dst) return ACT_BAD;
+    uint8_t is = MEM8(inv + 4u * src), id = MEM8(inv + 4u * dst);
+    uint32_t e = is && id ? combine_entry(is, id) : 0;
+    if (!e) return ACT_NOMIX;
+    uint8_t type = MEM8(e), first = MEM8(e + 1), res = MEM8(e + 3), extra = MEM8(e + 4);
+    if (type == 2 || type == 5 || type >= 6 || (type == 0 && first == 0x0C)) return ACT_MENU;
+    if (!jill_free("combine", dst)) return ACT_BUSY;
+    int ai = id == first ? dst : src, bi = ai == dst ? src : dst;
+    uint32_t A = inv + 4u * ai, B = inv + 4u * bi;
+    uint16_t unlimited = (MEM8(A + 2) & 3) == 3 ? 3 : 0;
+    uint8_t before = MEM8(A), was_a = MEM8(A + 1), item_b = MEM8(B), was_b = MEM8(B + 1);
+    int kind = -1;
+    unsigned amount = 0;
+    /* first step: what moves */
+    switch (type) {
+    case 3:
+        if (unlimited && MEM8(A + 1) > 0) { amount = MEM8(B + 1); kind = K_UNLOAD; break; }
+        if (MEM8(A + 1) > 0) return ACT_LOADED;
+        /* fall through: an empty weapon loads as in 0 */
+    case 0: {
+        if (type == 0 && unlimited) MEM8(A + 1) = 0;
+        unsigned limit = MEM8(A_ITEM_INFO + 4u * MEM8(A) + 1), have = MEM8(A + 1);
+        if (limit <= have) return ACT_FULL;
+        unsigned room = limit - have;
+        if (room >= MEM8(B + 1)) { amount = MEM8(B + 1); MEM32(B) = 0; kind = K_ALL; }
+        else {
+            amount = room;
+            if ((MEM8(B + 2) & 3) != 3) MEM8(B + 1) -= (uint8_t)room;
+            kind = K_PART;
+        }
+        break;
+    }
+    case 1:
+        MEM32(B) = 0;
+        kind = K_MIX;
+        break;
+    case 4:
+        amount = MEM8(B + 1);
+        if (MEM8(A + 1) == 0) { MEM32(B) = 0; kind = K_ALL; }
+        else kind = K_SWAP;
+        break;
+    }
+    /* second step: the slots */
+    switch (kind) {
+    case K_MIX:
+        MEM8(A) = res;
+        MEM8(A + 1) = extra;
+        MEM16(A + 2) = info_flags(res);
+        if ((MEM32(A_UNLOCKS) & (0x80000000u >> 9)) && (res == 0x0D || res == 0x10)) MEM8(A + 2) |= 3;
+        break;
+    case K_ALL: case K_PART:
+        if (type == 3 || type == 4) {
+            MEM8(A) = res;
+            MEM16(A + 2) = (uint16_t)(info_flags(res) | MEM8(A + 3) << 8);
+        }
+        MEM8(A + 1) = (uint8_t)(MEM8(A + 1) + amount);
+        break;
+    case K_SWAP: case K_UNLOAD:
+        MEM8(B) = kind == K_SWAP ? extra : unload_rounds(MEM8(A), MEM8(B));
+        MEM16(B + 2) = (uint16_t)(info_flags(MEM8(B)) | MEM8(B + 3) << 8);
+        MEM8(B + 1) = MEM8(A + 1);
+        MEM8(A) = res;
+        MEM16(A + 2) = (uint16_t)(info_flags(res) | MEM8(A + 3) << 8);
+        MEM8(A + 1) = (uint8_t)amount;
+        break;
+    }
+    MEM16(A + 2) |= unlimited;
+    fprintf(stderr, "[act] combine slots %d+%d (type %d): %02X x%d + %02X x%d -> slot %d %02X x%d, slot %d %02X x%d\n",
+            ai, bi, type, before, was_a, item_b, was_b,
+            ai, MEM8(A), MEM8(A + 1), bi, MEM8(B), MEM8(B + 1));
+    if (MEM8(inv + 0x128) == ai && MEM8(A) != before) equip(inv, ai, MEM8(A));   /* new kind in hand */
+    return ACT_DONE;
+}
+
+/* Called once a frame on the game thread (re3_pad.c's poll). */
+void re3_actions_poll(void) {
+    int req = g_act_req;
+    if (req < 0 || !g_re3_booted) return;
+    g_act_req = -1;
+    int a = req & 0xFF, b = (req >> 8) & 0xFF;
+    g_act_result = (req >> 16) << 4 | (b == 0xFF ? use_now(a) : combine_now(a, b));
+}
+
+/* Queue "use what is in this slot" (equip a weapon, use a healing item); returns the
+ * request's number, which the snapshot's "act" reports back with the outcome. */
+JNIEXPORT jint JNICALL Java_com_re3thor_hud_NativeState_use(JNIEnv *env, jclass cls, jint slot) {
+    (void)env, (void)cls;
+    int seq = (g_act_seq + 1) & 0x7FFF;
+    g_act_seq = seq;
+    g_act_req = seq << 16 | 0xFF00 | (slot & 0xFF);
+    return seq;
+}
+
+/* Queue "combine the item in slot src with the one in slot dst" (dragged from src onto dst). */
+JNIEXPORT jint JNICALL Java_com_re3thor_hud_NativeState_combine(JNIEnv *env, jclass cls, jint src, jint dst) {
+    (void)env, (void)cls;
+    int seq = (g_act_seq + 1) & 0x7FFF;
+    g_act_seq = seq;
+    g_act_req = seq << 16 | (dst & 0xFF) << 8 | (src & 0xFF);
+    return seq;
 }

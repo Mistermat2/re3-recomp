@@ -71,6 +71,8 @@ static void open_pads(void) {
     }
 }
 
+void re3_actions_poll(void);                           /* re3_hud.c */
+
 static void pad_poll(void) {
     if ((g_polls++ % 60) == 0) open_pads();
     static const SDL_GameControllerButton k_btn[B_N] = {
@@ -103,6 +105,7 @@ static void pad_poll(void) {
         hle_input_key(want[vk], (uint32_t)vk, scan_of_vk((uint8_t)vk));
         if (g_trace) fprintf(stderr, "[pad] vk %02X %s\n", vk, want[vk] ? "down" : "up");
     }
+    re3_actions_poll();                                /* the tracker's tap-to-equip, between frames */
 }
 
 void re3_pad_init(void) {
