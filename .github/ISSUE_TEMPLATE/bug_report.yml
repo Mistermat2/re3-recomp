@@ -1,0 +1,56 @@
+name: Bug report
+description: Something goes wrong in setup, the game or the tracker
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please don't attach anything from the game itself (the exe,
+        Rofs files, saves, map or item exports, dumps): screenshots and logs are fine.
+  - type: input
+    id: device
+    attributes:
+      label: Device and Android version
+      placeholder: AYN Thor, Android 13
+    validations:
+      required: true
+  - type: dropdown
+    id: app
+    attributes:
+      label: Which app
+      options:
+        - RE3 (builds on device), from the releases
+        - One I built myself
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Release or commit
+      placeholder: v1.1.2
+  - type: dropdown
+    id: game
+    attributes:
+      label: Which game
+      options:
+        - Resident Evil 3
+        - The Mercenaries
+        - Setup (before either starts)
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, where in the game (area, cutscene, menu), what you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: |
+        `Android/data/com.re3thor.game.ondevice/files/re3.log` (`merce.log` for The Mercenaries;
+        `re3build.log` or `mercebuild.log` for setup). Use `com.re3thor.game` if you built it
+        yourself. Paste the end of it, or attach the file.
+      render: text

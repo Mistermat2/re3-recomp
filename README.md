@@ -157,7 +157,17 @@ The tracker's map is made again on the device after an update when its format ch
 - The Mercenaries: one run played (title, a stage, the result screen); the tracker's Items
   page actions in it are untested.
 - Only the GOG release, and only arm64 Android 11 or newer; laid out for the AYN Thor's two
-  screens.
+  screens and tested only on it. On a phone with one screen the game should run without the
+  tracker, but that is untested.
 
-If something breaks, `Android/data/com.re3thor.game/files/re3.log` (`merce.log` for The
-Mercenaries) on the device says what the game was doing; lines starting `ICALL: unresolved VA` mean code that still needs seeding.
+If something breaks, `Android/data/com.re3thor.game.ondevice/files/re3.log` (`merce.log` for
+The Mercenaries; `com.re3thor.game` instead if you built the APK with the game in it) on the
+device says what the game was doing; lines starting `ICALL: unresolved VA` mean code that
+still needs seeding. Setup problems are in `re3build.log` and `mercebuild.log` in the same
+folder.
+
+## Contributing
+
+Bug reports, fixes and testing on other devices are welcome: see
+[CONTRIBUTING.md](CONTRIBUTING.md), including the one rule (nothing from the game in issues
+or pull requests).

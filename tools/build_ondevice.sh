@@ -6,7 +6,9 @@
 # Needs what tools/build_android.sh needs, plus the project's .venv (capstone's Python part is
 # packed from it). Downloads the pinned Termux packages (clang, lld, Python, capstone; about
 # 75 MB) into build/termux the first time.
-# Env: as build_android.sh (DEV_TOOLS, ANDROID_HOME, ...), JAVA_HOME, GRADLE.
+# Env: as build_android.sh (DEV_TOOLS, ANDROID_HOME, ...), JAVA_HOME, GRADLE; RE3_SIGNING, the
+# release key's properties file (see android/app/build.gradle.kts). Without it the APK is signed
+# with your debug key: fine for your own devices, but not for releases.
 set -eu
 HERE=$(cd "$(dirname "$0")/.." && (pwd -W 2>/dev/null || pwd))
 DEV_TOOLS=${DEV_TOOLS:-$(cd ~ && (pwd -W 2>/dev/null || pwd))/dev-tools}
@@ -23,7 +25,13 @@ PY="$HERE/.venv/Scripts/python.exe"; [ -x "$PY" ] || PY="$HERE/.venv/bin/python"
 RUNTIME_ONLY=1 sh "$HERE/tools/build_android.sh"
 HERE="$HERE" PCRECOMP="$PCRECOMP" PLMPEG="$PLMPEG" TERMUX="$HERE/build/termux" \
   NDK_TC="$(ls -d "$NDK"/toolchains/llvm/prebuilt/* | head -1)" "$PY" "$HERE/tools/pack_ondevice.py"
-( cd "$HERE/android" && JAVA_HOME="$JDK" ANDROID_HOME="$ANDROID_HOME" "$GRADLE" --no-daemon -q -Pondevice=true clean assembleDebug )
+if [ -n "${RE3_SIGNING:-}" ] && [ -f "$RE3_SIGNING" ]; then
+  TASK=assembleRelease; OUT=release/app-release.apk
+else
+  echo "RE3_SIGNING not set: signing with the debug key (not for releases)" >&2
+  TASK=assembleDebug; OUT=debug/app-debug.apk
+fi
+( cd "$HERE/android" && JAVA_HOME="$JDK" ANDROID_HOME="$ANDROID_HOME" "$GRADLE" --no-daemon -q -Pondevice=true clean $TASK )
 APK="$HERE/build/re3-recomp-$(git -C "$HERE" describe --tags --always --dirty).apk"
-cp "$HERE/android/app/build/outputs/apk/debug/app-debug.apk" "$APK"
+cp "$HERE/android/app/build/outputs/apk/$OUT" "$APK"
 ls -la "$APK"

@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
 }
@@ -17,6 +19,13 @@ val gameIcon = !onDevice && gameRes.resolve("mipmap-anydpi-v26/ic_game.xml").isF
 val exeSha = rootProject.file("../gen/exe.sha256").let { if (it.isFile) it.readText().trim() else "" }
 // ...and of RE3_MERCE.exe, The Mercenaries (tools/lift.py --merce).
 val merceSha = rootProject.file("../gen/merce/exe.sha256").let { if (it.isFile) it.readText().trim() else "" }
+// Release signing (the public APK, assembleRelease): a properties file with storeFile (relative
+// to it), storePassword, keyAlias and keyPassword, named by -Psigning=<file> or RE3_SIGNING. It
+// is kept outside the repo; every release must be signed with the same key, or an update would
+// need an uninstall, which deletes the app's saves.
+val signingFile = ((findProperty("signing") as String?) ?: System.getenv("RE3_SIGNING"))
+    ?.let { file(it) }?.takeIf { it.isFile }
+val signingProps = signingFile?.let { f -> Properties().apply { f.inputStream().use { load(it) } } }
 
 android {
     namespace = "com.re3thor.game"
@@ -28,14 +37,31 @@ android {
         buildConfigField("boolean", "ON_DEVICE", onDevice.toString())
         minSdk = 30
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 10102                    // major * 10000 + minor * 100 + patch
+        versionName = "1.1.2"
         ndk { abiFilters += listOf("arm64-v8a") }
         buildConfigField("String", "GAME_EXE_SHA256", "\"$exeSha\"")
         buildConfigField("String", "MERCE_EXE_SHA256", "\"$merceSha\"")
         manifestPlaceholders["appIcon"] = if (gameIcon) "@mipmap/ic_game" else "@mipmap/ic_launcher"
         manifestPlaceholders["appRoundIcon"] = if (gameIcon) "@mipmap/ic_game" else "@mipmap/ic_launcher_round"
     }
+
+    signingConfigs {
+        if (signingProps != null) create("release") {
+            storeFile = signingFile!!.parentFile.resolve(signingProps.getProperty("storeFile"))
+            storePassword = signingProps.getProperty("storePassword")
+            keyAlias = signingProps.getProperty("keyAlias")
+            keyPassword = signingProps.getProperty("keyPassword")
+        }
+    }
+
+    buildTypes {
+        getByName("release") {
+            if (signingProps != null) signingConfig = signingConfigs.getByName("release")
+        }
+    }
+
+    lint { checkReleaseBuilds = false }
 
     sourceSets {
         getByName("main") {
