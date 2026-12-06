@@ -24,6 +24,14 @@ ignores. Not affiliated with or endorsed by Capcom. Resident Evil is a trademark
   - Jill's condition (Fine, Caution, Danger, Poison, Virus) with the game's heartbeat
   - the equipped weapon with its loaded and spare ammo
   - an explored map kept per save, brought back when you load that save
+- An Items page on the bottom screen (the button at the map's top-left): Jill's slots with
+  the game's own item pictures and counts, and the equipped weapon outlined. Without opening
+  the game's menu:
+  - tap a weapon to equip it, or a healing item to use it
+  - drag one item onto another to combine them: reload a weapon, merge ammo, mix herbs or
+    gunpowder, load enhanced rounds, swap grenade launcher rounds
+  - it works while Jill is free to move (not while aiming) and follows the game's own
+    rules; when something can't be done, the slot says why ("Full", "Not now", ...)
 - Setup on the device from your own GOG folder: no PC tools needed.
 - Soft reset: hold Select + Start for 2 s.
 
@@ -41,6 +49,12 @@ ignores. Not affiliated with or endorsed by Capcom. Resident Evil is a trademark
              alt="An alley off Business Main Street; the map below shows yellow and red doors and a save room"></td>
     <td><img src="docs/images/dual-screen-main-street.jpg"
              alt="Business Main Street with a wrecked police car; the street map below"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/dual-screen-items.jpg"
+             alt="The Items page on the bottom screen: Jill's ten slots with item pictures and counts, the equipped assault rifle outlined"></td>
+    <td><img src="docs/images/dual-screen-items-drag.jpg"
+             alt="A first aid spray being dragged onto the first aid box on the Items page, the box outlined where it would drop"></td>
   </tr>
 </table>
 
