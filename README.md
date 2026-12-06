@@ -14,6 +14,16 @@ The code here is under the MIT license (LICENSE); it builds on
        alt="The police station's Main Hall on the top screen; on the bottom screen the station map with Jill's position, the room name and items left, her condition and heartbeat, and the equipped assault rifle with its ammo">
 </p>
 
+## Download
+
+[Releases](https://github.com/RetroWave64/re3-recomp/releases) has `re3-ondevice.apk`, "RE3
+(builds on device)": the app without any of the game in it. Install it on an arm64 Android 11+
+device (made for the AYN Thor), then choose your GOG game folder as described in
+[Putting the game on the device](#putting-the-game-on-the-device). The app copies the game
+files and recompiles your own ResidentEvil3.exe and RE3_MERCE.exe on the device, once: about
+2.5 minutes each on the Thor. Leave about 2 GB free for setup; afterwards the app takes about 850 MB
+(the game files, and the compiler, kept for rebuilding after an update).
+
 ## What you get
 
 - The game recompiled to native ARM64 code, running full screen on the Thor's top screen
@@ -96,7 +106,8 @@ Windows).
   "RE3 (builds on device)", holds the runtime, the tracker and a toolchain (pcrecomp's lifter
   on Python, clang and lld for Android) but none of the game. At setup it recompiles the
   user's own ResidentEvil3.exe and RE3_MERCE.exe on the device: about 2.5 minutes each on the
-  Thor, once. It downloads the pinned Termux packages it needs (about 75 MB) the first time.
+  Thor, once. The script downloads the pinned Termux packages it packs (about 75 MB) into
+  `build/termux` the first time. This APK can be shared: it is the one in the releases.
 
 1. Tools, in a `dev-tools` folder in your home folder (or set `DEV_TOOLS`; each can also be
    set on its own, see the top of `tools/build_android.sh`):
@@ -119,7 +130,8 @@ Windows).
    The APK is `android/app/build/outputs/apk/debug/app-debug.apk`; install it with
    `adb install -r`, then set the game up as above.
 
-Don't share the APK or anything in `gen/`, `out/` or `build/`: they contain the game.
+Don't share the APK made with the game in it, or anything else in `gen/`, `out/` or `build/`:
+they contain the game. Only `build/re3-ondevice.apk` can be shared.
 
 ## Fixes
 
