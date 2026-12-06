@@ -46,6 +46,7 @@ static void rd(uint32_t va, void *out, size_t n) {
 }
 
 static volatile int g_act_result;   /* the tracker's last action (below) */
+static volatile int g_act_options;  /* for ACT_CHOOSE: the two results, first | second << 8 */
 
 /* One JSON object in re3hud's format, or {"game":false} before the exe is mapped. */
 static int snapshot(char *out, int cap) {
@@ -86,8 +87,9 @@ static int snapshot(char *out, int cap) {
     uint32_t sys = (uint32_t)gs[0] | (uint32_t)gs[1] << 8 | (uint32_t)gs[2] << 16 | (uint32_t)gs[3] << 24;
     int pickups = 0;
     for (uint32_t a = A_ITEM_FLG7; a < A_ITEM_FLG8 + ITEM_FLG_LEN; a++) pickups += __builtin_popcount(MEM8(a));
-    len += snprintf(out + len, cap - len, ",\"demo\":%s,\"pickups\":%d,\"act\":[%d,%d]}",
-                    sys & 0x10000000u ? "true" : "false", pickups, g_act_result >> 4, g_act_result & 15);
+    len += snprintf(out + len, cap - len, ",\"demo\":%s,\"pickups\":%d,\"act\":[%d,%d,%d,%d]}",
+                    sys & 0x10000000u ? "true" : "false", pickups, g_act_result >> 4, g_act_result & 15,
+                    g_act_options & 0xFF, (g_act_options >> 8) & 0xFF);
     return len;
 }
 
@@ -152,9 +154,9 @@ JNIEXPORT jbyteArray JNICALL Java_com_re3thor_hud_NativeState_heartbeat(JNIEnv *
 #define A_COMBINE     0x52AF00u   /* 8 bytes an entry: type, a, b, result, amount; a = 0xFF ends it */
 #define A_ITEM_INFO   0x52AC50u   /* 4 bytes an item: kind, stack limit, -, slot flags */
 #define A_UNLOCKS     0xA61F60u   /* bit array, most significant bit first (0x426AB0) */
-enum { ACT_NONE, ACT_DONE, ACT_BAD, ACT_BUSY, ACT_NONEED, ACT_FULL, ACT_MENU, ACT_LOADED, ACT_NOMIX };
+enum { ACT_NONE, ACT_DONE, ACT_BAD, ACT_BUSY, ACT_NONEED, ACT_FULL, ACT_MENU, ACT_LOADED, ACT_NOMIX, ACT_CHOOSE };
 
-static volatile int g_act_req = -1;     /* seq << 16 | second slot (0xFF: none) << 8 | slot, or -1 */
+static volatile int g_act_req = -1;     /* seq << 16 | second slot (0xFF: none) << 8 | choice << 4 | slot, or -1 */
 static volatile int g_act_seq;
 
 /* What a healing item does, from the menu's cases: heal = max HP >> shift (-1: nothing,
@@ -243,8 +245,7 @@ static int use_now(int slot) {
  *      loaded"), which becomes the entry's result, B's count added as in 0
  *   4  grenade launcher rounds: an empty launcher takes B; a loaded one swaps, its rounds
  *      going back to B as the entry's amount item
- *   2, 5  gunpowder with the reloading tool or grenade rounds: the menu asks which rounds to
- *      make and scales the yield (0x4DAA70, 0x4DAF1C): "Use menu"
+ *   2  gunpowder with the reloading tool, 5  gunpowder with grenade rounds: see mix_powder
  *   6  0x6E on a weapon: not handled; nor the mine thrower's reload (0x4DAA70 does more): "Use menu"
  * The menu's second step (0x4DB760, its cases by 0x64 below as K_*) writes the slots; when the
  * weapon in hand changes kind, it is equipped again as the status screen does on closing. */
@@ -269,7 +270,93 @@ static uint8_t unload_rounds(uint8_t weapon, uint8_t keep) {
     }
 }
 
-static int combine_now(int src, int dst) {
+/* ---- gunpowder ----
+ * Making rounds (0x4DAA70, 0x4DAF1C, 0x4DADFD; slots written as 0x4DB760's cases 3 and 4):
+ * the yield is the entry's amount plus a bonus that grows with the batches of that kind of
+ * rounds made so far (u16 counters at inventory +0x12C: handgun, shotgun, magnum, grenade;
+ * kinds from 0x530D08), from the table 0x52B330 (5 steps of {up to this many made, tenths
+ * extra} a kind; grenade rounds from gunpowder, type 5, use 0x52B36C and the grenade count);
+ * enhanced rounds get a smaller bonus; doubled when the game-state bit 0x17 is set; counter
+ * plus one.
+ *   2  the reloading tool loses one use (emptied at 1); the gunpowder becomes the rounds. Once
+ *      more than 6 handgun or shotgun batches are made the menu asks normal or enhanced: the
+ *      enhanced entry is the next one (0x4DB720). The tracker asks too (ACT_CHOOSE, the two
+ *      results in g_act_options; the answer comes back as choice 1 normal, 2 enhanced).
+ *   5  grenade rounds and gunpowder make flame, acid or freeze rounds: 6 grenade rounds are
+ *      used; with 6 or fewer, all of them, and the yield scaled by count / 6.
+ * The slots follow the menu's order, the dragged slot as its first choice and the slot dropped
+ * on as the second. */
+#define A_MIX_KINDS   0x530D08u   /* pairs: rounds item, kind; 0xFF ends */
+#define A_MIX_BONUS   0x52B330u
+#define A_MIX_BONUS5  0x52B36Cu
+#define INV_MADE      0x12Cu
+
+static unsigned mix_bonus(uint32_t table, unsigned made) {
+    unsigned i = 0;
+    while (i < 4 && MEM8(table + 4 * i) < made) i++;
+    return MEM8(table + 4 * i + 1);
+}
+
+static int mix_kind(uint8_t rounds) {
+    uint32_t e = A_MIX_KINDS;
+    for (int k = 0; k < 32 && MEM8(e) != 0xFF; k++, e += 2)
+        if (MEM8(e) == rounds) return MEM8(e + 1);
+    return -1;
+}
+
+static int mix_powder(uint32_t inv, int src, int dst, uint32_t e, int choice) {
+    uint8_t type = MEM8(e), first = MEM8(e + 1);
+    int kind = type == 2 ? mix_kind(MEM8(e + 3)) : 3;
+    if (kind < 0 || kind > 3) return ACT_MENU;
+    uint32_t made = inv + INV_MADE + 2u * (uint32_t)kind;
+    if (type == 2 && kind <= 1 && MEM16(made) > 6) {           /* normal or enhanced? */
+        uint32_t e2 = e + 8;
+        if (MEM8(e2) == 2 && MEM8(e2 + 1) == first && MEM8(e2 + 2) == MEM8(e + 2)) {
+            if (choice == 0) { g_act_options = MEM8(e + 3) | MEM8(e2 + 3) << 8; return ACT_CHOOSE; }
+            if (choice == 2) e = e2;
+        }
+    }
+    if (!jill_free("mix", dst)) return ACT_BUSY;
+    uint8_t res = MEM8(e + 3), base = MEM8(e + 4);
+    unsigned amount, pct;
+    if (type == 2) {
+        pct = mix_bonus(A_MIX_BONUS + 20u * (uint32_t)kind, MEM16(made));
+        if (res == 0x1E || res == 0x1F) pct = pct == 5 ? 3 : pct == 7 ? 5 : pct == 0 || pct == 3 ? 1 : pct;
+        amount = (base + base * pct / 10 + (base * pct % 10 >= 5)) & 0xFF;
+    } else {
+        pct = mix_bonus(A_MIX_BONUS5, MEM16(made));
+        amount = (base + base * pct / 10) & 0xFF;
+    }
+    if (MEM32(A_GAME_STATE) & (0x80000000u >> 0x17)) amount = (amount * 2) & 0xFF;
+    MEM16(made) += 1;
+    /* which slot becomes the rounds (A) and which gives (B), and how (4DAD46/4DAE96/4DB023) */
+    uint32_t S = inv + 4u * src, D = inv + 4u * dst, A, B;
+    int all;                                                   /* B emptied, else it gives some */
+    if (type == 2) {                                           /* B is the tool */
+        if (MEM8(S) == first) { A = D; B = S; all = MEM8(S + 1) == 1; }
+        else if (MEM8(D + 1) == 1) { A = D; B = S; all = 1; }  /* the last use: rounds in its slot */
+        else { A = S; B = D; all = 0; }
+    } else {                                                   /* first is the grenade rounds */
+        uint32_t R = MEM8(S) == first ? S : D;
+        int n = MEM8(R + 1);
+        all = n <= 6;
+        if (all) amount = (amount * (unsigned)n / 6) & 0xFF;
+        if (R == S || all) { A = D; B = S; } else { A = S; B = D; }
+    }
+    uint8_t was_a = MEM8(A), was_b = MEM8(B), was_bn = MEM8(B + 1);
+    uint16_t unlimited = (MEM8(A + 2) & 3) == 3 ? 3 : 0;
+    if (all) MEM32(B) = 0;
+    else if ((MEM8(B + 2) & 3) != 3) MEM8(B + 1) = (uint8_t)(MEM8(B + 1) - (type == 2 ? 1 : 6));
+    MEM8(A) = res;
+    MEM8(A + 1) = (uint8_t)amount;
+    MEM16(A + 2) = (uint16_t)(info_flags(res) | unlimited);
+    fprintf(stderr, "[act] mix slots %d+%d (type %d, kind %d, made %d, +%u0%%): %02X + %02X x%d -> %02X x%u, %02X x%d\n",
+            (int)((A - inv) / 4), (int)((B - inv) / 4), type, kind, MEM16(made), pct, was_a, was_b, was_bn,
+            res, amount, MEM8(B), MEM8(B + 1));
+    return ACT_DONE;
+}
+
+static int combine_now(int src, int dst, int choice) {
     uint32_t inv = MEM32(A_INV_PTR);
     int n = slot_count();
     if (inv != A_SLOTS || src < 0 || src >= n || dst < 0 || dst >= n || src == dst) return ACT_BAD;
@@ -277,7 +364,8 @@ static int combine_now(int src, int dst) {
     uint32_t e = is && id ? combine_entry(is, id) : 0;
     if (!e) return ACT_NOMIX;
     uint8_t type = MEM8(e), first = MEM8(e + 1), res = MEM8(e + 3), extra = MEM8(e + 4);
-    if (type == 2 || type == 5 || type >= 6 || (type == 0 && first == 0x0C)) return ACT_MENU;
+    if (type >= 6 || (type == 0 && first == 0x0C)) return ACT_MENU;
+    if (type == 2 || type == 5) return mix_powder(inv, src, dst, e, choice);
     if (!jill_free("combine", dst)) return ACT_BUSY;
     int ai = id == first ? dst : src, bi = ai == dst ? src : dst;
     uint32_t A = inv + 4u * ai, B = inv + 4u * bi;
@@ -351,8 +439,9 @@ void re3_actions_poll(void) {
     int req = g_act_req;
     if (req < 0 || !g_re3_booted) return;
     g_act_req = -1;
-    int a = req & 0xFF, b = (req >> 8) & 0xFF;
-    g_act_result = (req >> 16) << 4 | (b == 0xFF ? use_now(a) : combine_now(a, b));
+    int a = req & 0x0F, choice = (req >> 4) & 0x0F, b = (req >> 8) & 0xFF;
+    g_act_options = 0;
+    g_act_result = (req >> 16) << 4 | (b == 0xFF ? use_now(a) : combine_now(a, b, choice));
 }
 
 /* Queue "use what is in this slot" (equip a weapon, use a healing item); returns the
@@ -365,11 +454,12 @@ JNIEXPORT jint JNICALL Java_com_re3thor_hud_NativeState_use(JNIEnv *env, jclass 
     return seq;
 }
 
-/* Queue "combine the item in slot src with the one in slot dst" (dragged from src onto dst). */
-JNIEXPORT jint JNICALL Java_com_re3thor_hud_NativeState_combine(JNIEnv *env, jclass cls, jint src, jint dst) {
+/* Queue "combine the item in slot src with the one in slot dst" (dragged from src onto dst);
+ * choice answers an ACT_CHOOSE: 0 not yet asked, 1 the first result, 2 the second. */
+JNIEXPORT jint JNICALL Java_com_re3thor_hud_NativeState_combine(JNIEnv *env, jclass cls, jint src, jint dst, jint choice) {
     (void)env, (void)cls;
     int seq = (g_act_seq + 1) & 0x7FFF;
     g_act_seq = seq;
-    g_act_req = seq << 16 | (dst & 0xFF) << 8 | (src & 0xFF);
+    g_act_req = seq << 16 | (dst & 0xFF) << 8 | (choice & 0x0F) << 4 | (src & 0x0F);
     return seq;
 }

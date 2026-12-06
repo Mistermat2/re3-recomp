@@ -115,6 +115,12 @@ final class HudView extends View {
     private int dragSlot = -1;                    // the slot under the finger since it went down
     private boolean dragging;                     // ... and it has moved: the item follows it
     private float downX, downY, dragX, dragY;
+    private int askFrom = -1;                     // the dragged slot of the waiting combine
+    /** The game asked which rounds to make (gunpowder with the reloading tool): the two slots,
+     *  what was in them, the two choices and where they were drawn. */
+    private int chooseFrom = -1, chooseTo = -1, chooseIdFrom, chooseIdTo;
+    private final int[] chooseItems = new int[2];
+    private final RectF[] chooseRects = { new RectF(), new RectF() };
     private boolean follow = true;                // centred on Jill
     private float zoom = 1;                       // times the automatic scale
     private float viewX, viewY;                   // map centre (map units) while not following
@@ -140,7 +146,7 @@ final class HudView extends View {
             case MotionEvent.ACTION_DOWN: {
                 int i = slotAt(x, y);
                 GameState s = state;
-                dragSlot = s != null && i >= 0 && i < s.slots.length && s.slots[i][0] != 0 ? i : -1;
+                dragSlot = chooseFrom < 0 && s != null && i >= 0 && i < s.slots.length && s.slots[i][0] != 0 ? i : -1;
                 dragging = false;
                 downX = x;
                 downY = y;
@@ -164,7 +170,7 @@ final class HudView extends View {
                 dragging = false;
                 dragSlot = -1;
                 if (was) {
-                    if (to >= 0 && to != from) combineSlots(from, to);
+                    if (to >= 0 && to != from) combineSlots(from, to, 0);
                     invalidate();
                 }
                 return was;
@@ -191,7 +197,14 @@ final class HudView extends View {
     private boolean button(MotionEvent e) {
         float x = e.getX(), y = e.getY();
         if (bigButton.contains(x, y)) { big = !big; invalidate(); return true; }
-        if (itemsButton.contains(x, y)) { items = !items; invalidate(); return true; }
+        if (items && chooseFrom >= 0) {                  // the rounds chooser takes every tap
+            for (int k = 0; k < 2; k++)
+                if (chooseRects[k].contains(x, y)) { combineSlots(chooseFrom, chooseTo, k + 1); break; }
+            chooseFrom = -1;
+            invalidate();
+            return true;
+        }
+        if (itemsButton.contains(x, y)) { items = !items; chooseFrom = -1; invalidate(); return true; }
         if (items) for (int i = 0; i < cells.size(); i++)
             if (cells.get(i).contains(x, y)) { tapSlot(i); return true; }
         if (followButton.contains(x, y)) { follow = true; invalidate(); return true; }
@@ -870,6 +883,46 @@ final class HudView extends View {
                 picture.setAlpha(255);
             }
         }
+        if (chooseFrom >= 0) drawChooser(c, area, u, slots);
+    }
+
+    /** "Make which rounds?": the two the game offers, side by side over the slots. Closes by
+     *  itself if the slots change underneath (the game menu, a pickup). */
+    private void drawChooser(Canvas c, RectF area, float u, int[][] slots) {
+        if (chooseFrom >= slots.length || chooseTo >= slots.length
+                || slots[chooseFrom][0] != chooseIdFrom || slots[chooseTo][0] != chooseIdTo) {
+            chooseFrom = -1;
+            return;
+        }
+        fill.setColor(0xD8101014);
+        c.drawRect(area, fill);
+        float top = area.top + 10 * u;
+        text.setColor(TEXT);
+        text.setTextSize(4.5f * u);
+        String title = "Make which rounds?";
+        c.drawText(title, area.centerX() - text.measureText(title) / 2, top + 4.5f * u, text);
+        float gap = 3 * u, w = Math.min((area.width() - 3 * gap) / 2, 46 * u), h = Math.min(w * 0.85f, area.bottom - top - 12 * u);
+        float x0 = area.centerX() - w - gap / 2, y0 = top + 9 * u;
+        String[] names = { "Normal", "Enhanced" };
+        for (int k = 0; k < 2; k++) {
+            RectF r = chooseRects[k];
+            r.set(x0 + k * (w + gap), y0, x0 + k * (w + gap) + w, y0 + h);
+            fill.setColor(PANEL);
+            c.drawRoundRect(r, 1.5f * u, 1.5f * u, fill);
+            stroke.setColor(k == 1 ? CURRENT : DIM);
+            stroke.setStrokeWidth(0.5f * u);
+            c.drawRoundRect(r, 1.5f * u, 1.5f * u, stroke);
+            Bitmap pic = picture(chooseItems[k]);
+            if (pic != null) {
+                float kk = Math.min((w - 6 * u) / pic.getWidth(), (h * 0.62f) / pic.getHeight());
+                float pw = pic.getWidth() * kk, ph = pic.getHeight() * kk;
+                tmp.set(r.centerX() - pw / 2, r.top + 3 * u, r.centerX() + pw / 2, r.top + 3 * u + ph);
+                c.drawBitmap(pic, null, tmp, picture);
+            }
+            text.setColor(TEXT);
+            text.setTextSize(4 * u);
+            c.drawText(names[k], r.centerX() - text.measureText(names[k]) / 2, r.bottom - 3 * u, text);
+        }
     }
 
     /** A tap on a slot: a weapon not already in hand is equipped, a healing item used (the game
@@ -890,12 +943,13 @@ final class HudView extends View {
 
     /** An item dragged onto another: the game combines them as the item menu's Combine does
      *  (reload, merge ammo, mix herbs or parts), or says why not on the slot dropped on. */
-    private void combineSlots(int from, int to) {
+    private void combineSlots(int from, int to, int choice) {
         GameState s = state;
         if (s == null || askSlot >= 0 || from >= s.slots.length || to >= s.slots.length) return;
         if (s.slots[from][0] == 0 || s.slots[to][0] == 0) return;
-        askSeq = NativeState.requestCombine(from, to);
+        askSeq = NativeState.requestCombine(from, to, choice);
         askSlot = askSeq < 0 ? -1 : to;
+        askFrom = from;
         askTime = SystemClock.uptimeMillis();
         performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY);
     }
@@ -906,6 +960,14 @@ final class HudView extends View {
         long now = SystemClock.uptimeMillis();
         if (state != null && state.actSeq == askSeq) {
             int r = state.actResult;
+            if (r == GameState.ACT_CHOOSE && askFrom >= 0 && askFrom < state.slots.length && askSlot < state.slots.length) {
+                chooseFrom = askFrom;                        // ask which rounds, on top of the slots
+                chooseTo = askSlot;
+                chooseIdFrom = state.slots[askFrom][0];
+                chooseIdTo = state.slots[askSlot][0];
+                chooseItems[0] = state.actOption1;
+                chooseItems[1] = state.actOption2;
+            }
             String why = refusal(r);
             if (why != null) {
                 refusedSlot = askSlot;

@@ -14,13 +14,14 @@ final class NativeState {
      *  between two frames (re3_hud.c); returns the request's number, reported back in GameState.act. */
     static native int use(int slot);
 
-    /** Asks the game to combine the item in slot src with the one in slot dst (src dragged onto dst). */
-    static native int combine(int src, int dst);
+    /** Asks the game to combine the item in slot src with the one in slot dst (src dragged onto
+     *  dst). choice answers GameState.ACT_CHOOSE: 0 not asked yet, 1 the first item, 2 the second. */
+    static native int combine(int src, int dst, int choice);
 
     /** {@link #combine}, or -1 when the game library isn't loaded. */
-    static int requestCombine(int src, int dst) {
+    static int requestCombine(int src, int dst, int choice) {
         try {
-            return combine(src, dst);
+            return combine(src, dst, choice);
         } catch (UnsatisfiedLinkError e) {
             return -1;
         }

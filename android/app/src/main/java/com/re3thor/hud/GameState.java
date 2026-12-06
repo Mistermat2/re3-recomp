@@ -25,8 +25,10 @@ final class GameState {
     byte[] itemFlags = new byte[0];
     /** The last tracker action the game carried out: its number and outcome (ACT_*). */
     int actSeq = -1, actResult;
+    /** For ACT_CHOOSE: the two items the game could make (normal, enhanced rounds). */
+    int actOption1, actOption2;
     static final int ACT_DONE = 1, ACT_BAD = 2, ACT_BUSY = 3, ACT_NONEED = 4, ACT_FULL = 5, ACT_MENU = 6,
-            ACT_LOADED = 7, ACT_NOMIX = 8;
+            ACT_LOADED = 7, ACT_NOMIX = 8, ACT_CHOOSE = 9;
     /** Script flag groups re3hud sends (0, 3, 4, 7, 48), raw bytes. */
     final Map<Integer, byte[]> flags = new HashMap<>();
 
@@ -49,7 +51,12 @@ final class GameState {
         s.demo = o.optBoolean("demo", false);
         s.pickups = o.optInt("pickups", -1);
         JSONArray act = o.optJSONArray("act");
-        if (act != null) { s.actSeq = act.getInt(0); s.actResult = act.getInt(1); }
+        if (act != null) {
+            s.actSeq = act.getInt(0);
+            s.actResult = act.getInt(1);
+            s.actOption1 = act.optInt(2);
+            s.actOption2 = act.optInt(3);
+        }
         JSONArray eq = o.optJSONArray("equip");
         if (eq != null) { s.equipSlot = eq.getInt(0); s.equipId = eq.getInt(1); }
         JSONArray sl = o.getJSONArray("slots");
