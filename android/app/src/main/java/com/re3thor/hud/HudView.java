@@ -548,6 +548,7 @@ final class HudView extends View {
         c.drawPath(set.backdrop, fill);
         // Bigger rooms first, so a room inside another (R100 inside R101) isn't painted over.
         for (GameMap.Entry en : set.drawOrder) {
+            if (en.level != here.entry.level) continue;         // another floor of the building
             List<String> ids = entryRooms.get(en);
             boolean seen = false;
             int left = 0;
@@ -568,7 +569,10 @@ final class HudView extends View {
             c.drawPath(en.detail, fill);
         }
         c.restore();
-        drawDoors(c, set, u);
+        // doors and the dot stay inside the map area too, off the status panel beside it
+        c.save();
+        c.clipRect(area);
+        drawDoors(c, set, here.entry.level, u);
 
         if (p != null) {
             float[] q = {p[0], p[1]};
@@ -580,6 +584,7 @@ final class HudView extends View {
             fill.setAlpha(255);
             c.drawCircle(q[0], q[1], 1.5f * u, fill);
         }
+        c.restore();
     }
 
     /** On the game's map: each doorway of the explored rooms in the shape of the game's own
@@ -587,13 +592,13 @@ final class HudView extends View {
      *  unlocked). A doorway is in the door lists of both rooms it joins, and some rooms list one
      *  more than once (set under different conditions): those become one, locked if any of
      *  them is. A doorway the game's map has no icon for gets a bar along the door's area. */
-    private void drawDoors(Canvas c, GameMap.Set set, float u) {
+    private void drawDoors(Canvas c, GameMap.Set set, int level, float u) {
         GameState s = state;
         // Per pair of rooms, per room: its markers {x, y, locked, wide}, duplicates merged.
         Map<String, Map<String, java.util.List<float[]>>> pairs = new java.util.HashMap<>();
         for (Map.Entry<String, GameMap.Link> e : gameMap.links.entrySet()) {
             GameMap.Link l = e.getValue();
-            if (l.set != set || !progress.visited.contains(e.getKey())) continue;
+            if (l.set != set || l.entry.level != level || !progress.visited.contains(e.getKey())) continue;
             MapData.Room room = map.rooms.get(e.getKey());
             if (room == null) continue;
             for (MapData.Door d : room.doors) {
@@ -629,7 +634,7 @@ final class HudView extends View {
             }
             if (other != null) doorways.addAll(other);
             for (float[] k : doorways) {
-                GameMap.DoorIcon icon = nearestIcon(set, k[0], k[1]);
+                GameMap.DoorIcon icon = nearestIcon(set, level, k[0], k[1]);
                 if (icon == null) { bars.add(k); continue; }
                 Boolean locked = icons.get(icon);
                 icons.put(icon, (locked != null && locked) || k[2] > 0);
@@ -664,10 +669,11 @@ final class HudView extends View {
         c.restore();
     }
 
-    private static GameMap.DoorIcon nearestIcon(GameMap.Set set, float x, float y) {
+    private static GameMap.DoorIcon nearestIcon(GameMap.Set set, int level, float x, float y) {
         GameMap.DoorIcon best = null;
         double bd = DOOR_ICON_PX;
         for (GameMap.DoorIcon d : set.doorIcons) {
+            if (d.level != level) continue;
             double dist = Math.hypot(d.bounds.centerX() - x, d.bounds.centerY() - y);
             if (dist <= bd) { bd = dist; best = d; }
         }

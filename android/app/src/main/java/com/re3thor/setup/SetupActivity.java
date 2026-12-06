@@ -219,8 +219,19 @@ public final class SetupActivity extends Activity {
     private static boolean mapsReady(File dir) {
         File items = new File(dir, "items");
         String[] pics = items.list();
-        return new File(dir, "mapdata.json").isFile() && new File(dir, "gamemap.json").isFile()
+        return new File(dir, "mapdata.json").isFile() && gamemapCurrent(new File(dir, "gamemap.json"))
                 && pics != null && pics.length > 0;
+    }
+
+    /** gamemap.json is there and made by this version of MapExport (or a later one). */
+    private static boolean gamemapCurrent(File f) {
+        if (!f.isFile()) return false;
+        try {
+            JSONObject o = new JSONObject(new String(MapExport.readFile(f), StandardCharsets.UTF_8));
+            return o.optInt("version") >= MapExport.GAMEMAP_VERSION;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     // ---------------------------------------------------------------- import

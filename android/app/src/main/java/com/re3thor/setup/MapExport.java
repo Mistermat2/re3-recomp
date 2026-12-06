@@ -263,6 +263,28 @@ public final class MapExport {
     private static final int SCALE = 461;                  // game units per map pixel
     private static final double MAX_DOOR_ERR = 6, DIRECT_DOOR_ERR = 4.5, MIN_FLOOR_FIT = 0.4;
     private static final int ROOM_ENTRIES = 0x29;
+    /** gamemap.json's version: 2 added each room's floor ("level") in sets with several, 3 the
+     *  fitted anchor of 200/700's street and its stray block left out. An
+     *  older file is made again at the next start (SetupActivity.mapsReady). */
+    public static final int GAMEMAP_VERSION = 3;
+    /** Pieces at least this tall (sheet pixels) are the map's frame. A set with several floors
+     *  in one picture (the police station's 1F and 2F) carries the frame in the first room of
+     *  each floor, so a frame starts a new floor. */
+    private static final int FRAME_HEIGHT = 150;
+
+    private static boolean isFrame(Piece p) { return p.v1 - p.v0 >= FRAME_HEIGHT; }
+
+    /** Each room entry's floor (0 the first), or null when the set has one floor. */
+    private static int[] levels(List<List<Piece>> ents) {
+        int n = Math.min(ents.size(), ROOM_ENTRIES), floors = 0;
+        int[] out = new int[n];
+        for (int i = 0; i < n; i++) {
+            boolean frame = false;
+            for (Piece p : ents.get(i)) frame |= isFrame(p);
+            if (frame && ++floors > 1) for (int k = i; k < n; k++) out[k]++;
+        }
+        return floors < 2 ? null : out;
+    }
 
     /** The map sheet: 4bpp, each pixel packs two 2-bit images (low: palettes 0-7, high: 8-15). */
     private static final class Sheet {
@@ -401,13 +423,30 @@ public final class MapExport {
     }
 
     private static Map<String, Object> exportSet(byte[] d, int s, int index) {
+        return exportSet(d, s, index, null);
+    }
+
+    /** drop: entry -> indices of its pieces left out (see strayPieces). */
+    private static Map<String, Object> exportSet(byte[] d, int s, int index, Map<Integer, Set<Integer>> drop) {
         Sheet pix = new Sheet(d, s);
         List<List<Piece>> ents = entries(d, s);
         Map<Integer, List<Integer>> anc = anchors(d, s);
         Map<String, Object> rooms = new LinkedHashMap<>();
         Map<Long, Integer> backdrop = new LinkedHashMap<>();
+        int[] lv = levels(ents);
         for (int i = 0; i < ents.size(); i++) {
-            Map<Long, Integer> px = paint(pix, ents.get(i));
+            List<Piece> items = ents.get(i);
+            Set<Integer> gone = drop != null ? drop.get(i) : null;
+            if (gone != null) {
+                List<Piece> keep = new ArrayList<>();
+                for (int k = 0; k < items.size(); k++) if (!gone.contains(k)) keep.add(items.get(k));
+                items = keep;
+            }
+            if (lv != null && i < ROOM_ENTRIES) {                // the frame isn't the room
+                items = new ArrayList<>(items);
+                items.removeIf(MapExport::isFrame);
+            }
+            Map<Long, Integer> px = paint(pix, items);
             if (i >= ROOM_ENTRIES) { backdrop.putAll(px); continue; }
             if (px.isEmpty() && !anc.containsKey(i)) continue;
             Map<String, Object> r = new LinkedHashMap<>();
@@ -417,6 +456,7 @@ public final class MapExport {
             r.put("detail", rects(withValue(px, 3)));
             r.put("doors", doors(ents.get(i)));
             r.put("door_icons", doorIcons(pix, ents.get(i)));
+            if (lv != null) r.put("level", lv[i]);
             rooms.put(String.format("%02X", i), r);
         }
         int bx0 = Integer.MAX_VALUE, by0 = Integer.MAX_VALUE, bx1 = Integer.MIN_VALUE, by1 = Integer.MIN_VALUE;
@@ -496,6 +536,74 @@ public final class MapExport {
         return sum / doors.size();
     }
 
+    /** An anchor for an entry the game gives none (200/700's street), from the room's own doors:
+     *  the shift that puts the most doors on the entry's door icons (at least two), averaged
+     *  over those doors; null if no shift does. As export_gamemap.py's fit_anchor. */
+    private static List<Integer> fitAnchor(Map<String, Object> room, Map<String, Object> entry) {
+        List<List<Integer>> icons = lists(entry.get("doors"));
+        List<Map<String, Object>> drs = maps(room.get("doors"));
+        if (icons.isEmpty() || drs.isEmpty()) return null;
+        List<double[]> pts = new ArrayList<>();
+        for (Map<String, Object> dr : drs) {
+            List<Integer> rc = ints(dr.get("rect"));
+            pts.add(new double[]{(rc.get(0) + rc.get(2)) / 2.0 / SCALE, -((rc.get(1) + rc.get(3)) / 2.0) / SCALE});
+        }
+        int bestN = -1;
+        double bestErr = 0;
+        List<double[]> best = null;                          // {px, py, icon x, icon y}
+        for (double[] q : pts)
+            for (List<Integer> ic : icons) {
+                double tx = ic.get(0) - q[0], ty = ic.get(1) - q[1], err = 0;
+                List<double[]> pairs = new ArrayList<>();
+                for (double[] r : pts) {
+                    double e = Double.MAX_VALUE;
+                    List<Integer> near = null;
+                    for (List<Integer> j : icons) {
+                        double v = Math.hypot(r[0] + tx - j.get(0), r[1] + ty - j.get(1));
+                        if (v < e) { e = v; near = j; }
+                    }
+                    if (e < MAX_DOOR_ERR) { pairs.add(new double[]{r[0], r[1], near.get(0), near.get(1)}); err += e; }
+                }
+                if (pairs.size() > bestN || (pairs.size() == bestN && err < bestErr)) {
+                    bestN = pairs.size(); bestErr = err; best = pairs;
+                }
+            }
+        if (bestN < 2) return null;
+        double tx = 0, ty = 0;
+        for (double[] pr : best) { tx += pr[2] - pr[0]; ty += pr[3] - pr[1]; }
+        tx /= best.size(); ty /= best.size();
+        int mx = (int) Math.rint(tx), my = (int) Math.rint(ty);  // map pixel (mx, my) is world (wx, wz)
+        return list(mx, my, (int) Math.rint((mx - tx) * SCALE), (int) Math.rint((ty - my) * SCALE));
+    }
+
+    /** A piece this big (sheet pixels) that no linked room's floor reaches is left out. */
+    private static final int STRAY_AREA = 1500;
+
+    /** Indices of an entry's big pieces none of its rooms' floors reach (room 200's entry also
+     *  holds a 284x102 block far from the street). floors: the linked rooms' floor rectangles. */
+    private static Set<Integer> strayPieces(byte[] d, int s, Map<String, Object> entry, int idx, List<List<Integer>> floors) {
+        Set<Integer> out = new java.util.TreeSet<>();
+        List<Integer> a = ints(entry.get("anchor"));
+        if (a == null || floors.isEmpty()) return out;
+        double[] fs = {0.1, 0.3, 0.5, 0.7, 0.9};
+        List<double[]> pts = new ArrayList<>();
+        for (List<Integer> f : floors)
+            for (double fx : fs)
+                for (double fz : fs)
+                    pts.add(toMap(a, f.get(0) + (f.get(2) - f.get(0)) * fx, f.get(1) + (f.get(3) - f.get(1)) * fz));
+        List<Piece> items = entries(d, s).get(idx);
+        for (int k = 0; k < items.size(); k++) {
+            Piece p = items.get(k);
+            int w = p.u1 - p.u0 + 1, h = p.v1 - p.v0 + 1;
+            if ((p.fl & 4) != 0 || w * h < STRAY_AREA) continue;
+            boolean hit = false;
+            for (double[] q : pts)
+                if (p.x - 2 <= q[0] && q[0] <= p.x + w + 2 && p.y - 2 <= q[1] && q[1] <= p.y + h + 2) { hit = true; break; }
+            if (!hit) out.add(k);
+        }
+        return out;
+    }
+
     /** Lexicographic compare of (a0, a1) against (b0, b1). */
     private static boolean less(double a0, double a1, double b0, double b1) {
         return a0 < b0 || (a0 == b0 && a1 < b1);
@@ -508,9 +616,9 @@ public final class MapExport {
         Map<String, Map<String, Object>> rdt = new LinkedHashMap<>();
         for (Map<String, Object> r : roomList) rdt.put((String) r.get("id"), r);
         List<Map<String, Object>> sets = new ArrayList<>();
-        int k0 = 0;
+        List<Integer> offs = new ArrayList<>();
         for (int o = 0; o < d.length - 8; o += 0x800)
-            if (Le.s32(d, o) == 4 && Le.s32(d, o + 4) == 0x24) sets.add(exportSet(d, o, k0++));
+            if (Le.s32(d, o) == 4 && Le.s32(d, o + 4) == 0x24) { sets.add(exportSet(d, o, offs.size())); offs.add(o); }
         // score every set against every stage and index shift, then link each room
         Map<List<Integer>, Double> score = new LinkedHashMap<>();
         for (Map<String, Object> st : sets) {
@@ -617,8 +725,40 @@ public final class MapExport {
                 }
             }
         }
+        // an entry the game gives no anchor (200/700's street): fit one from a linked room's doors
+        for (String rid : new java.util.TreeSet<>(links.keySet())) {
+            List<Object> l = links.get(rid);
+            Map<String, Object> e = (Map<String, Object>) ((Map<String, Object>) sets.get((Integer) l.get(0)).get("rooms")).get((String) l.get(1));
+            if (e.get("anchor") == null) e.put("anchor", fitAnchor(rdt.get(rid), e));
+        }
+        // big pieces no linked room's floor reaches are not those rooms: draw the entries without
+        Map<String, List<List<Integer>>> floors = new java.util.TreeMap<>();
+        for (Map.Entry<String, List<Object>> le : links.entrySet()) {
+            List<Object> l = le.getValue();
+            List<List<Integer>> fl = lists(rdt.get(le.getKey()).get("floor"));
+            List<List<Integer>> acc = floors.computeIfAbsent(String.format("%d:%s", (Integer) l.get(0), l.get(1)), x -> new ArrayList<>());
+            if (fl != null) acc.addAll(fl);
+        }
+        Map<Integer, Map<Integer, Set<Integer>>> drops = new java.util.TreeMap<>();
+        for (Map.Entry<String, List<List<Integer>>> fe : floors.entrySet()) {
+            int k = Integer.parseInt(fe.getKey().substring(0, fe.getKey().indexOf(':')));
+            String idx = fe.getKey().substring(fe.getKey().indexOf(':') + 1);
+            Map<String, Object> e = (Map<String, Object>) ((Map<String, Object>) sets.get(k).get("rooms")).get(idx);
+            Set<Integer> stray = strayPieces(d, offs.get(k), e, Integer.parseInt(idx, 16), fe.getValue());
+            if (!stray.isEmpty()) drops.computeIfAbsent(k, x -> new LinkedHashMap<>()).put(Integer.parseInt(idx, 16), stray);
+        }
+        for (Map.Entry<Integer, Map<Integer, Set<Integer>>> de : drops.entrySet()) {
+            int k = de.getKey();
+            Map<String, Object> fresh = exportSet(d, offs.get(k), k, de.getValue());
+            Map<String, Object> old = (Map<String, Object>) sets.get(k).get("rooms");
+            Map<String, Object> rooms = (Map<String, Object>) fresh.get("rooms");
+            for (Map.Entry<String, Object> re : rooms.entrySet())
+                if (old.containsKey(re.getKey()))
+                    ((Map<String, Object>) re.getValue()).put("anchor", ((Map<String, Object>) old.get(re.getKey())).get("anchor"));
+            sets.set(k, fresh);
+        }
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("version", 1);
+        out.put("version", GAMEMAP_VERSION);
         out.put("source", "MAP_U.MAP");
         out.put("sets", sets);
         out.put("links", links);

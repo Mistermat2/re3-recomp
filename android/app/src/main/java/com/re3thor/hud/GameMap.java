@@ -23,6 +23,9 @@ final class GameMap {
         Path floor = new Path(), edge = new Path(), detail = new Path();
         RectF bounds = new RectF();
         boolean hasBounds;
+        /** Its floor (0 the first) in a set that holds several floors in one picture
+         *  (the police station's 1F and 2F); 0 otherwise. */
+        int level;
     }
 
     /** A door icon of the game's map: its own pixels (a bar across the doorway: upright, flat
@@ -30,6 +33,7 @@ final class GameMap {
     static final class DoorIcon {
         final Path path = new Path();
         final RectF bounds = new RectF();
+        int level;
     }
 
     static final class Set {
@@ -71,6 +75,7 @@ final class GameMap {
                 Entry e = new Entry();
                 JSONArray a = r.optJSONArray("anchor");
                 if (a != null) e.anchor = new int[]{a.getInt(0), a.getInt(1), a.getInt(2), a.getInt(3)};
+                e.level = r.optInt("level", 0);                     // older files have none
                 addRects(e.floor, r.getJSONArray("floor"), e);
                 addRects(e.edge, r.getJSONArray("edge"), e);
                 addRects(e.detail, r.getJSONArray("detail"), e);
@@ -81,6 +86,7 @@ final class GameMap {
                     addRects(d.path, icons.getJSONArray(k), box);
                     if (!box.hasBounds) continue;
                     d.bounds.set(box.bounds);
+                    d.level = e.level;
                     s.doorIcons.add(d);
                 }
                 s.entries.put(key, e);

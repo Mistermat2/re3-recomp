@@ -6,14 +6,16 @@
 #
 # Also the launcher icon, from the game's own icon in the GOG install, into build/gameres.
 #
-# Env (defaults are this PC's): ANDROID_HOME, NDK, SDL2_SRC, PCRECOMP, PLMPEG, JOBS, OPT, GAME_DIR
+# Env: DEV_TOOLS (default: dev-tools in your home folder), and to override single tools
+# ANDROID_HOME, NDK, SDL2_SRC, PCRECOMP, PLMPEG; also JOBS, OPT, GAME_DIR
 set -eu
 HERE=$(cd "$(dirname "$0")/.." && (pwd -W 2>/dev/null || pwd))
-ANDROID_HOME=${ANDROID_HOME:-C:/Users/you/dev-tools/android-sdk}
+DEV_TOOLS=${DEV_TOOLS:-$(cd ~ && (pwd -W 2>/dev/null || pwd))/dev-tools}
+ANDROID_HOME=${ANDROID_HOME:-$DEV_TOOLS/android-sdk}
 NDK=${NDK:-$(ls -d "$ANDROID_HOME"/ndk/* | tail -1)}
-SDL2_SRC=${SDL2_SRC:-C:/Users/you/dev-tools/SDL2/SDL2-2.32.10}
-PCRECOMP=${PCRECOMP:-C:/Users/you/dev-tools/pcrecomp}
-PLMPEG=${PLMPEG:-C:/Users/you/dev-tools/pl_mpeg}
+SDL2_SRC=${SDL2_SRC:-$DEV_TOOLS/SDL2/SDL2-2.32.10}
+PCRECOMP=${PCRECOMP:-$DEV_TOOLS/pcrecomp}
+PLMPEG=${PLMPEG:-$DEV_TOOLS/pl_mpeg}
 CMAKE_BIN=$(ls -d "$ANDROID_HOME"/cmake/*/bin | tail -1)
 JOBS=${JOBS:-$(nproc)}
 OPT=${OPT:--O2}

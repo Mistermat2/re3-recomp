@@ -18,6 +18,15 @@ GAME = sys.argv[1] if len(sys.argv) > 1 else r'C:/Program Files/GOG Galaxy/Games
 PCRECOMP = sys.argv[2] if len(sys.argv) > 2 else os.path.expanduser('~/dev-tools/pcrecomp')
 # The GOG build this project was checked against (docs/feasibility.md).
 GOG_SIZE_OF_IMAGE = 0x667000
+# Functions reached only through pointer tables in the game's data, which pcrecomp's scan
+# misses (patches/pcrecomp-0005-lift-seeds.patch adds --seed). Unlifted, a call to one does
+# nothing ("ICALL: unresolved VA" in re3.log). Found by listing the data's code pointers that
+# land outside every lifted function; the 16-byte-aligned ones after padding are these.
+SEEDS = [
+    0x4A9990,  # per-enemy-type handler (table 0x52DCEC, type 7): unresolved in re3.log when Nemesis first attacked
+    0x498CF0,  # an enemy-work handler of the same shape
+    0x43DD90,  # sets four pointers at 0xA5C884, then jumps to 0x42AFD0
+]
 
 
 def main():
@@ -48,7 +57,8 @@ def main():
                     '--output', os.path.join(gen, 'c'),
                     '--pe-json', os.path.join(gen, 'pe.json'),
                     '--functions-json', os.path.join(gen, 'functions.json'),
-                    '--stubs', os.path.join(gen, 'import_stubs.c')],
+                    '--stubs', os.path.join(gen, 'import_stubs.c')]
+                   + [a for va in SEEDS for a in ('--seed', f'{va:x}')],
                    cwd=PCRECOMP, check=True)
 
 

@@ -1,0 +1,46 @@
+diff --git a/tools/lift/translator.py b/tools/lift/translator.py
+index 9387b16..d8abef9 100644
+--- a/tools/lift/translator.py
++++ b/tools/lift/translator.py
+@@ -44,7 +44,7 @@ def load_pe(filepath: str):
+     return info, pe_data, iat_map
+ 
+ 
+-def discover_functions(pe_data: bytes, info, iat_map: dict) -> dict:
++def discover_functions(pe_data: bytes, info, iat_map: dict, extra_seeds=()) -> dict:
+     """Discover all functions in the PE's code section.
+ 
+     The PE entry point and every export are seeded explicitly: they are
+@@ -54,10 +54,14 @@ def discover_functions(pe_data: bytes, info, iat_map: dict) -> dict:
+     instead, and `recomp_host_run` had no function at the entry VA. disasm32's
+     find_functions documents this (`seeds` -- "the PE entry point above all");
+     the default pipeline just never passed them.
++
++    extra_seeds (--seed) are more such VAs: functions reached only through a
++    pointer table in data (a game's per-type handler table) that the scan misses.
+     """
+     disasm = Disassembler(pe_data, info.image_base, info.sections)
+     seeds = [info.image_base + info.entry_point_rva]
+     seeds += [info.image_base + e.rva for e in getattr(info, 'exports', []) if e.rva]
++    seeds += list(extra_seeds)
+     functions = disasm.find_functions(info.code_start, info.code_end, iat_map, seeds=seeds)
+     return functions
+ 
+@@ -217,6 +221,8 @@ def main():
+                         help='Generate import stub file')
+     parser.add_argument('--pe-json', default=None,
+                         help='Export PE analysis to JSON')
++    parser.add_argument('--seed', action='append', default=[], type=lambda s: int(s, 16),
++                        metavar='VA', help='a function VA (hex) the scan misses; repeatable')
+ 
+     args = parser.parse_args()
+ 
+@@ -235,7 +241,7 @@ def main():
+ 
+     # Step 2: Discover functions
+     print(f"\n[*] Phase 2: Function discovery...")
+-    functions = discover_functions(pe_data, info, iat_map)
++    functions = discover_functions(pe_data, info, iat_map, args.seed)
+ 
+     if args.functions_json:
+         generate_function_list(functions, args.functions_json)

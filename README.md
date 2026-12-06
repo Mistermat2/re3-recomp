@@ -18,7 +18,8 @@ ignores. Not affiliated with or endorsed by Capcom. Resident Evil is a trademark
   (stretched to 16:9 by default; 4:3 and zoom are options), with its movies and sound.
 - A tracker on the bottom screen that reads the game as it runs:
   - the map of the current area, with the room you're in, the rooms you've explored and
-    Jill's position; drag, pinch to zoom, double-tap for a full-screen map
+    Jill's position; drag, pinch to zoom, double-tap for a full-screen map; buildings with
+    more than one floor (the police station) show the floor you're on
   - doors drawn like the game's own map: yellow if they open, red if locked
   - the items still left in each room
   - Jill's condition (Fine, Caution, Danger, Poison, Virus) with the game's heartbeat
@@ -74,3 +75,54 @@ device, for example to `Download/RE3`, then open the app and choose that folder.
 the exe is the GOG build this APK was made from, copies the game into its own folder and builds
 the tracker's maps. The copy in Download can be deleted afterwards. The Steam release is not
 supported: its exe is DRM-wrapped.
+
+## Building the APK
+
+There is no ready-made APK to download: the app is the game's own code, recompiled, so each
+person builds it from their own GOG copy. Everything below runs on a Windows PC in Git Bash
+(Git for Windows); the outputs (`gen/`, `out/`, `build/`, the APK) stay on your PC.
+
+1. Tools, in a `dev-tools` folder in your home folder (or set `DEV_TOOLS`; each can also be
+   set on its own, see the top of `tools/build_android.sh`):
+   - [pcrecomp](https://github.com/sp00nznet/pcrecomp) cloned as `pcrecomp` (tested at
+     `c15bbe6`; the fixes in `patches/` are applied to it by the build)
+   - the Android SDK as `android-sdk`, with an NDK (tested: 29) and CMake (3.31) from its
+     sdkmanager
+   - [SDL2](https://github.com/libsdl-org/SDL/releases) 2.32.10 source as `SDL2/SDL2-2.32.10`
+   - [pl_mpeg](https://github.com/phoboslab/pl_mpeg) as `pl_mpeg`
+   - a JDK 17 and Gradle 9
+   - Python 3; in this folder: `python -m venv .venv` then
+     `.venv/Scripts/pip install capstone pefile`
+2. Recompile your exe (about a minute):
+   `.venv/Scripts/python.exe tools/lift.py "C:/Program Files/GOG Galaxy/Games/Resident Evil 3"`
+3. Build the native libraries: `sh tools/build_android.sh` (set `GAME_DIR` if your game is
+   somewhere else; the launcher icon comes from it)
+4. Package: in `android/`, with `JAVA_HOME` and `ANDROID_HOME` set, `gradle assembleDebug`.
+   The APK is `android/app/build/outputs/apk/debug/app-debug.apk`; install it with
+   `adb install -r`, then set the game up as above.
+
+Don't share the APK or anything in `gen/`, `out/` or `build/`: they contain the game.
+
+## Fixes
+
+- Nemesis broke when he first attacked: one of the enemy handlers is only reached through a
+  table in the game's data and was never recompiled. It and two more found the same way are
+  now (`tools/lift.py` seeds them; `patches/pcrecomp-0005`).
+- Police station 2F: the tracker drew both floors over each other, hiding 2F. It now shows
+  the floor you're on (also a three-floor area later in the game).
+- Room 200 (and 700): no position dot, and a huge stray block drawn as the room; the dot's
+  position is now fitted from the room's doors and the block left out.
+- Door markers no longer spill out of the map onto the health panel.
+
+The tracker's map is made again on the device after an update when its format changed.
+
+## Known issues
+
+- Not yet played through to the end: fire and explosion scenes, the item box, some later
+  movies (ins01-09, endings) and a long session with many saves need more testing.
+- Items page: the "Mines out" message and the guard during cutscenes are untested.
+- Only the GOG release, and only arm64 Android 11 or newer; laid out for the AYN Thor's two
+  screens.
+
+If something breaks, `Android/data/com.re3thor.game/files/re3.log` on the device says what
+the game was doing; lines starting `ICALL: unresolved VA` mean code that still needs seeding.

@@ -5,12 +5,18 @@
 set -eu
 export MSYS_NO_PATHCONV=1
 HERE=$(cd "$(dirname "$0")/.." && (pwd -W 2>/dev/null || pwd))
-ADB=${ADB:-C:/Users/you/dev-tools/android-sdk/platform-tools/adb.exe}
+# DEV_TOOLS: default dev-tools in your home folder; ANDROID_HOME, ADB, JAVA_HOME, GRADLE override
+DEV_TOOLS=${DEV_TOOLS:-$(cd ~ && (pwd -W 2>/dev/null || pwd))/dev-tools}
+export DEV_TOOLS
+ANDROID_HOME=${ANDROID_HOME:-$DEV_TOOLS/android-sdk}
+ADB=${ADB:-$ANDROID_HOME/platform-tools/adb.exe}
+JDK=${JAVA_HOME:-$(ls -d "$DEV_TOOLS"/jdk-17* | head -1)}
+GRADLE=${GRADLE:-$(ls -d "$DEV_TOOLS"/gradle-*/bin/gradle | tail -1)}
 D=/sdcard/Android/data/com.re3thor.game/files
 WAIT=${1:-15}; [ $# -gt 0 ] && shift
 sh "$HERE/tools/build_android.sh" > "$HERE/build/native.log" 2>&1 || { tail -20 "$HERE/build/native.log"; exit 1; }
-( cd "$HERE/android" && JAVA_HOME=$(ls -d C:/Users/you/dev-tools/jdk-17* | head -1) ANDROID_HOME=C:/Users/you/dev-tools/android-sdk \
-  C:/Users/you/dev-tools/gradle-9.9.3/bin/gradle --no-daemon --console=plain -q assembleDebug > "$HERE/build/gradle.log" 2>&1 ) \
+( cd "$HERE/android" && JAVA_HOME="$JDK" ANDROID_HOME="$ANDROID_HOME" \
+  "$GRADLE" --no-daemon --console=plain -q assembleDebug > "$HERE/build/gradle.log" 2>&1 ) \
   || { grep -A8 "went wrong" "$HERE/build/gradle.log"; exit 1; }
 $ADB shell am force-stop com.re3thor.game
 $ADB install -r "$HERE/android/app/build/outputs/apk/debug/app-debug.apk" > /dev/null
