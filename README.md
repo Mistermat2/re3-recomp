@@ -1,11 +1,48 @@
 # re3-recomp
 
-Static recompilation of the 1999 PC Resident Evil 3 (GOG release) to native code, aiming at an
-Android build for the AYN Thor with the dual-screen tracker from `re3-thor-companion` built in.
+Static recompilation of the 1999 PC Resident Evil 3 (GOG release) to native code, as an
+Android app for the AYN Thor with a live tracker on the bottom screen.
 
 This repository contains tools and runtime code only. It never contains game code or data:
 everything generated from the user's own game files goes to `gen/` and `out/`, which git
-ignores.
+ignores. Not affiliated with or endorsed by Capcom. Resident Evil is a trademark of Capcom.
+
+<p align="center">
+  <img src="docs/images/dual-screen-main-hall.jpg" width="640"
+       alt="The police station's Main Hall on the top screen; on the bottom screen the station map with Jill's position, the room name and items left, her condition and heartbeat, and the equipped assault rifle with its ammo">
+</p>
+
+## What you get
+
+- The game recompiled to native ARM64 code, running full screen on the Thor's top screen
+  (stretched to 16:9 by default; 4:3 and zoom are options), with its movies and sound.
+- A tracker on the bottom screen that reads the game as it runs:
+  - the map of the current area, with the room you're in, the rooms you've explored and
+    Jill's position; drag, pinch to zoom, double-tap for a full-screen map
+  - doors drawn like the game's own map: yellow if they open, red if locked
+  - the items still left in each room
+  - Jill's condition (Fine, Caution, Danger, Poison, Virus) with the game's heartbeat
+  - the equipped weapon with its loaded and spare ammo
+  - an explored map kept per save, brought back when you load that save
+- Setup on the device from your own GOG folder: no PC tools needed.
+- Soft reset: hold Select + Start for 2 s.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td><img src="docs/images/dual-screen-backyard.jpg"
+             alt="A fight in the Private Backyard with the shotgun; the backyard map and shotgun ammo below"></td>
+    <td><img src="docs/images/dual-screen-cable-car.jpg"
+             alt="A zombie dog at the burning barricade in the Cable Car Area; the area map and handgun ammo below"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/dual-screen-alley.jpg"
+             alt="An alley off Business Main Street; the map below shows yellow and red doors and a save room"></td>
+    <td><img src="docs/images/dual-screen-main-street.jpg"
+             alt="Business Main Street with a wrecked police car; the street map below"></td>
+  </tr>
+</table>
 
 Status and plan: [docs/feasibility.md](docs/feasibility.md).
 
