@@ -1,0 +1,40 @@
+diff --git a/runtime/win32hle/screen.c b/runtime/win32hle/screen.c
+index 89b9cc1..5dd2cee 100644
+--- a/runtime/win32hle/screen.c
++++ b/runtime/win32hle/screen.c
+@@ -76,6 +76,8 @@ int hle_screen_scale(const char *name) {
+     return 0;
+ }
+ void hle_screen_bars(int blur) { g_bars = blur != 0; }
++static int g_fit;                                        /* 0 aspect, 1 stretch, 2 zoom */
++void hle_screen_fit(int fit) { g_fit = fit; }
+ static void settings_changed(void) {
+     g_shown_seq = ~0u;
+     if (hle_screen_settings_hook) hle_screen_settings_hook(k_modes[g_mode], g_bars, g_fullscreen);
+@@ -383,6 +385,11 @@ static void present(int flip) {
+         if (k < 1) k = 1;
+         g_dst.w = w * k, g_dst.h = h * k;
+     }
++    if (g_fit == 1) g_dst.w = ww, g_dst.h = wh;          /* stretch over the whole window */
++    else if (g_fit == 2) {                               /* zoom: fill, cut off what is beyond */
++        if ((long long)ww * h > (long long)wh * w) g_dst.w = ww, g_dst.h = (int)((long long)ww * h / w);
++        else g_dst.h = wh, g_dst.w = (int)((long long)wh * w / h);
++    }
+     g_dst.x = (ww - g_dst.w) / 2, g_dst.y = (wh - g_dst.h) / 2;
+     SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 255);
+     SDL_RenderClear(g_ren);
+diff --git a/runtime/win32hle/win32hle.h b/runtime/win32hle/win32hle.h
+index 240ed24..0499501 100644
+--- a/runtime/win32hle/win32hle.h
++++ b/runtime/win32hle/win32hle.h
+@@ -373,6 +373,10 @@ extern int (*hle_screen_overlay_hook)(const uint8_t *px16, int pitch, int w, int
+                                       uint32_t *ov, int *dx, int *dy, int *dw, int *dh);
+ int  hle_screen_scale(const char *name);   /* sharp, smooth, crt, nearest, integer: 0 if unknown */
+ void hle_screen_bars(int blur);            /* the bars beside the picture: a blur of it, or black */
++/* How the picture meets a window of another shape: 0 keeps its aspect (bars),
++ * 1 stretches it over the whole window, 2 zooms it to fill the window (the
++ * edges beyond it are cut off). */
++void hle_screen_fit(int fit);
+ extern void (*hle_screen_settings_hook)(const char *scale, int bars, int fullscreen);   /* F11/F12 changed them */
+ void hle_screen_fullscreen(int on);        /* as F11 does, the settings hook told */
+ void hle_screen_confine(int on);           /* hold the mouse in the picture while focused (default on) */

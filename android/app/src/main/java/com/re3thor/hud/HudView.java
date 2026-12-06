@@ -1,0 +1,725 @@
+package com.re3thor.hud;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.DashPathEffect;
+import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.os.SystemClock;
+import android.view.GestureDetector;
+import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
+import android.view.View;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/** Bottom-screen status display: live map on top, room plate + health + weapon box below. */
+final class HudView extends View {
+    private static final int BG = 0xFF101114, PANEL = 0xFF1C1D22, TEXT = 0xFFEDEDED, DIM = 0xFF8A8A90;
+    private static final int CLEARED = 0xFF2E8B57, ITEMS_LEFT = 0xFFB23A3A, UNEXPLORED = 0x335F5F66;
+    private static final int CURRENT = 0xFFF0A030, PLAYER = 0xFFFFD27A;
+    /** Doors: red while locked, yellow when they open (no lock, or unlocked; the game's map
+     *  draws its doors in this orange-yellow). */
+    private static final int DOOR_LOCKED = 0xFFFF4040, DOOR_UNLOCKED = 0xFFF2B03A, DOOR_EDGE = 0xFF101114;
+    /** One room's door markers this close on the game's map (its pixels) are the same doorway. */
+    private static final float DOOR_SAME_PX = 10f;
+    /** A doorway takes the shape of the game's door icon this close to it (map pixels). */
+    private static final float DOOR_ICON_PX = 6f;
+    private static final int FINE = 0xFF4CAF50, CAUTION = 0xFFD8C040, CAUTION_LOW = 0xFFE08030,
+            DANGER = 0xFFD84040, POISON = 0xFFA070D8;
+
+    private final Progress progress;
+    private MapData map;
+    private GameMap gameMap;
+    /** Room ids sharing each game-map entry (alternate versions of a room share one). */
+    private final Map<GameMap.Entry, List<String>> entryRooms = new HashMap<>();
+    private GameState state;
+    private boolean connected;
+    private String message;
+
+    private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint dashed = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint picture = new Paint(Paint.FILTER_BITMAP_FLAG);
+    /** Item pictures from tools/export_items.py (files/items/<id>.png); null = not loaded. */
+    private File itemDir;
+    private final Map<Integer, Bitmap> pictures = new HashMap<>();
+    private final Map<String, Path> roomPaths = new HashMap<>();
+    private final Matrix m = new Matrix();
+    private final RectF tmp = new RectF();
+
+    HudView(Context ctx, Progress progress) {
+        super(ctx);
+        this.progress = progress;
+        setFocusable(false);
+        stroke.setStyle(Paint.Style.STROKE);
+        dashed.setStyle(Paint.Style.STROKE);
+        dashed.setColor(0xFF6B6B70);
+        text.setColor(TEXT);
+        text.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL));
+        gestures = new GestureDetector(ctx, new GestureDetector.SimpleOnGestureListener() {
+            @Override public boolean onDown(MotionEvent e) { return true; }
+            @Override public boolean onScroll(MotionEvent a, MotionEvent b, float dx, float dy) {
+                if (!pinch.isInProgress()) pan(dx, dy);
+                return true;
+            }
+            @Override public boolean onSingleTapUp(MotionEvent e) { button(e); return true; }
+            @Override public boolean onDoubleTap(MotionEvent e) {
+                if (!button(e)) { big = !big; invalidate(); }
+                return true;
+            }
+            @Override public void onLongPress(MotionEvent e) { performLongClick(); }
+        });
+        pinch = new ScaleGestureDetector(ctx, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            @Override public boolean onScale(ScaleGestureDetector d) {
+                zoomBy(d.getScaleFactor(), d.getFocusX(), d.getFocusY());
+                return true;
+            }
+        });
+        pinch.setQuickScaleEnabled(false);
+    }
+
+    // ---------------------------------------------------------------- touch
+    // Drag moves the map, pinch zooms it, double-tap (or the corner button) makes it fill the
+    // whole screen. After a drag the map stays put until the follow button is tapped or Jill
+    // goes through a door. Long-press stays the clear-explored-rooms gesture.
+
+    private final GestureDetector gestures;
+    private final ScaleGestureDetector pinch;
+    private boolean big;                          // map over the whole screen, status strip hidden
+    private boolean follow = true;                // centred on Jill
+    private float zoom = 1;                       // times the automatic scale
+    private float viewX, viewY;                   // map centre (map units) while not following
+    private float drawnScale = 1, drawnX, drawnY; // the last frame's transform
+    private boolean flipY;                        // room-outline map: z grows upward
+    private String lastRoom;
+    private final RectF mapArea = new RectF(), bigButton = new RectF(), followButton = new RectF();
+
+    @Override
+    public boolean onTouchEvent(MotionEvent e) {
+        pinch.onTouchEvent(e);
+        gestures.onTouchEvent(e);
+        return true;
+    }
+
+    /** Runs the button under the tap, if there is one. */
+    private boolean button(MotionEvent e) {
+        float x = e.getX(), y = e.getY();
+        if (bigButton.contains(x, y)) { big = !big; invalidate(); return true; }
+        if (followButton.contains(x, y)) { follow = true; invalidate(); return true; }
+        return false;
+    }
+
+    private void pan(float dx, float dy) {
+        if (follow) { follow = false; viewX = drawnX; viewY = drawnY; }
+        viewX += dx / drawnScale;
+        viewY += (flipY ? -dy : dy) / drawnScale;
+        invalidate();
+    }
+
+    private void zoomBy(float f, float fx, float fy) {
+        float old = drawnScale, now = old * f;
+        zoom = Math.max(0.2f, Math.min(8f, zoom * f));
+        if (!follow) {                            // keep the spot under the fingers where it is
+            float ox = fx - mapArea.centerX(), oy = fy - mapArea.centerY();
+            viewX += ox / old - ox / now;
+            viewY += (flipY ? -1 : 1) * (oy / old - oy / now);
+        }
+        invalidate();
+    }
+
+    private void drawButtons(Canvas c, RectF area, float u) {
+        float s = 7 * u, gap = 1.5f * u;
+        bigButton.set(area.right - gap - s, area.top + gap, area.right - gap, area.top + gap + s);
+        buttonBack(c, bigButton);
+        stroke.setColor(TEXT);
+        stroke.setStrokeWidth(0.5f * u);
+        float d = s * 0.28f, k = s * 0.16f;
+        for (int sx = -1; sx <= 1; sx += 2) for (int sy = -1; sy <= 1; sy += 2) {
+            if (!big) {                           // enlarge: corners pointing out
+                float x = bigButton.centerX() + sx * d, y = bigButton.centerY() + sy * d;
+                c.drawLine(x, y, x - sx * k, y, stroke);
+                c.drawLine(x, y, x, y - sy * k, stroke);
+            } else {                              // shrink: corners pointing in
+                float x = bigButton.centerX() + sx * (d - k), y = bigButton.centerY() + sy * (d - k);
+                c.drawLine(x, y, x + sx * k, y, stroke);
+                c.drawLine(x, y, x, y + sy * k, stroke);
+            }
+        }
+        if (follow) { followButton.setEmpty(); return; }
+        followButton.set(bigButton.left - gap - s, bigButton.top, bigButton.left - gap, bigButton.bottom);
+        buttonBack(c, followButton);
+        float cx = followButton.centerX(), cy = followButton.centerY(), r = s * 0.2f;
+        stroke.setColor(PLAYER);
+        c.drawCircle(cx, cy, r, stroke);
+        c.drawLine(cx - r * 1.6f, cy, cx - r * 0.6f, cy, stroke);
+        c.drawLine(cx + r * 0.6f, cy, cx + r * 1.6f, cy, stroke);
+        c.drawLine(cx, cy - r * 1.6f, cx, cy - r * 0.6f, stroke);
+        c.drawLine(cx, cy + r * 0.6f, cx, cy + r * 1.6f, stroke);
+        fill.setColor(PLAYER);
+        c.drawCircle(cx, cy, r * 0.35f, fill);
+    }
+
+    private void buttonBack(Canvas c, RectF r) {
+        fill.setColor(PANEL);
+        fill.setAlpha(220);
+        c.drawRoundRect(r, r.width() * 0.2f, r.width() * 0.2f, fill);
+        fill.setAlpha(255);
+    }
+
+    void setItemDir(File dir) { itemDir = dir; pictures.clear(); invalidate(); }
+
+    /** The game's picture of an item, or null when it wasn't exported to the device. */
+    private Bitmap picture(int id) {
+        if (itemDir == null) return null;
+        if (!pictures.containsKey(id)) {
+            File f = new File(itemDir, String.format("%02x.png", id));
+            pictures.put(id, f.isFile() ? BitmapFactory.decodeFile(f.getPath()) : null);
+        }
+        return pictures.get(id);
+    }
+
+    void setMap(MapData map) { this.map = map; roomPaths.clear(); invalidate(); }
+    void setGameMap(GameMap g) {
+        gameMap = g;
+        entryRooms.clear();
+        if (g != null) for (Map.Entry<String, GameMap.Link> e : g.links.entrySet())
+            entryRooms.computeIfAbsent(e.getValue().entry, k -> new ArrayList<>()).add(e.getKey());
+        invalidate();
+    }
+    void setState(GameState s) { state = s; invalidate(); }
+    void setConnected(boolean c) { connected = c; invalidate(); }
+    void setMessage(String msg) { message = msg; invalidate(); }
+    boolean hasMap() { return map != null; }
+
+    @Override
+    protected void onDraw(Canvas c) {
+        int w = getWidth(), h = getHeight();
+        float u = Math.min(w, h) / 100f;                    // layout unit: 1% of the short side
+        c.drawColor(BG);
+        float mapBottom = big ? h - 2 * u : h * 0.66f;
+        RectF mapRect = new RectF(2 * u, 2 * u, w - 2 * u, mapBottom);
+        mapArea.set(mapRect);
+        bigButton.setEmpty();
+        followButton.setEmpty();
+        if (state != null && state.inPlay() && !state.roomId().equals(lastRoom)) {
+            lastRoom = state.roomId();                       // through a door: follow Jill again
+            follow = true;
+        }
+
+        if (map == null) {
+            centered(c, message != null ? message : "Tap to load mapdata.json", mapRect, 4.5f * u, TEXT);
+        } else if (state == null || !state.inPlay()) {
+            centered(c, connected ? "Waiting for gameplay…" : "Waiting for the game…", mapRect, 4.5f * u, DIM);
+        } else if (gameMap != null && gameMap.links.containsKey(state.roomId())) {
+            drawGameMap(c, mapRect, u);
+        } else {
+            drawMap(c, mapRect, u);
+        }
+        if (map != null && message != null)                 // a prompt over the map (new-game reset)
+            centered(c, message, new RectF(mapRect.left, mapRect.top, mapRect.right, mapRect.top + 10 * u), 3.5f * u, TEXT);
+        if (map != null) drawButtons(c, mapRect, u);
+        if (!big) drawStatusStrip(c, new RectF(2 * u, mapBottom + 2 * u, w - 2 * u, h - 2 * u), u);
+        postInvalidateDelayed(33);                          // heartbeat line and player pulse
+    }
+
+    // ---------------------------------------------------------------- map
+
+    private void drawMap(Canvas c, RectF area, float u) {
+        GameState s = state;
+        MapData.Room cur = map.rooms.get(s.roomId());
+        if (cur == null) {
+            centered(c, "Room " + s.roomId() + " isn't in the map data", area, 4 * u, DIM);
+            return;
+        }
+        // Rooms to show: visited rooms in this layout group, plus unvisited rooms they lead to.
+        Set<MapData.Room> visited = new LinkedHashSet<>(), seen = new LinkedHashSet<>();
+        for (String id : progress.visited) {
+            MapData.Room r = map.rooms.get(id);
+            if (r != null && r.group == cur.group) visited.add(r);
+        }
+        visited.add(cur);
+        for (MapData.Room r : visited)
+            for (MapData.Door d : r.doors) {
+                MapData.Room t = map.rooms.get(d.target);
+                if (t != null && t.group == cur.group && !visited.contains(t)) seen.add(t);
+            }
+
+        // World bounds -> screen transform (z grows upward, so flip it).
+        RectF world = new RectF();
+        boolean any = false;
+        List<MapData.Room> all = new ArrayList<>(visited);
+        all.addAll(seen);
+        for (MapData.Room r : all) {
+            RectF b = roomBounds(r);
+            if (b == null) continue;
+            if (any) world.union(b); else { world.set(b); any = true; }
+        }
+        world.union(s.x + cur.offX, s.z + cur.offZ);
+        float pad = 6 * u;
+        float scale = Math.min((area.width() - 2 * pad) / Math.max(world.width(), 1),
+                               (area.height() - 2 * pad) / Math.max(world.height(), 1));
+        RectF cb = roomBounds(cur);
+        float cx = world.centerX(), cz = world.centerY();
+        if (cb != null) {                                    // keep the current room readable
+            float minScale = 0.3f * Math.min(area.width() / Math.max(cb.width(), 1), area.height() / Math.max(cb.height(), 1));
+            if (scale < minScale) { scale = minScale; cx = s.x + cur.offX; cz = s.z + cur.offZ; }
+        }
+        scale *= zoom;
+        if (zoom > 1.01f) { cx = s.x + cur.offX; cz = s.z + cur.offZ; }   // zoomed in: on Jill
+        if (!follow) { cx = viewX; cz = viewY; }
+        drawnScale = scale; drawnX = cx; drawnY = cz; flipY = true;
+        m.reset();
+        m.postTranslate(-cx, -cz);
+        m.postScale(scale, -scale);
+        m.postTranslate(area.centerX(), area.centerY());
+
+        c.save();
+        c.clipRect(area);
+        float trailCell = Progress.CELL * scale;
+        for (MapData.Room r : seen) {
+            fill.setColor(UNEXPLORED);
+            drawRoom(c, r, fill);
+        }
+        dashed.setStrokeWidth(0.3f * u);
+        dashed.setPathEffect(new DashPathEffect(new float[]{1.2f * u, 0.8f * u}, 0));
+        for (MapData.Room r : seen) drawRoom(c, r, dashed);
+        for (MapData.Room r : visited) {
+            fill.setColor(MapData.itemsLeft(r, s) > 0 ? ITEMS_LEFT : CLEARED);
+            drawRoom(c, r, fill);
+            Set<Long> cells = progress.trail.get(r.id);
+            if (cells != null) for (long cell : cells) {
+                float[] p = {Progress.cellX(cell) * (float) Progress.CELL + r.offX, Progress.cellZ(cell) * (float) Progress.CELL + r.offZ};
+                m.mapPoints(p);
+                c.drawRect(p[0], p[1] - trailCell, p[0] + trailCell, p[1], fill);
+            }
+        }
+        stroke.setColor(DOOR_EDGE);
+        stroke.setStrokeWidth(0.3f * u);
+        for (MapData.Room r : visited)
+            for (MapData.Door d : r.doors) {
+                int st = MapData.doorState(d, s);
+                if (st == MapData.DOOR_ABSENT) continue;
+                tmp.set(d.rect[0] + r.offX, d.rect[1] + r.offZ, d.rect[2] + r.offX, d.rect[3] + r.offZ);
+                m.mapRect(tmp);
+                // a bar across the doorway, along the door area's longer side, as on the game's map
+                float cxd = tmp.centerX(), cyd = tmp.centerY(), thin = 0.9f * u;
+                if (tmp.width() >= tmp.height()) tmp.set(cxd - Math.max(tmp.width(), 3 * thin) / 2, cyd - thin / 2, cxd + Math.max(tmp.width(), 3 * thin) / 2, cyd + thin / 2);
+                else tmp.set(cxd - thin / 2, cyd - Math.max(tmp.height(), 3 * thin) / 2, cxd + thin / 2, cyd + Math.max(tmp.height(), 3 * thin) / 2);
+                fill.setColor(st == MapData.DOOR_LOCKED ? DOOR_LOCKED : DOOR_UNLOCKED);
+                c.drawRect(tmp, fill);
+                c.drawRect(tmp, stroke);
+            }
+        stroke.setColor(CURRENT);
+        stroke.setStrokeWidth(0.7f * u);
+        drawRoom(c, cur, stroke);
+
+        float[] p = {s.x + cur.offX, s.z + cur.offZ};
+        m.mapPoints(p);
+        float pulse = (SystemClock.uptimeMillis() % 1000) / 1000f;
+        fill.setColor(PLAYER);
+        fill.setAlpha((int) (120 * (1 - pulse)));
+        c.drawCircle(p[0], p[1], 1.5f * u + 2.5f * u * pulse, fill);
+        fill.setAlpha(255);
+        c.drawCircle(p[0], p[1], 1.5f * u, fill);
+        c.restore();
+    }
+
+    /** Map pixels shown across the map area's width when zoomed in on the player. */
+    private static final float VIEW_WIDTH = 190f;
+    private static final int BACKDROP = 0xFF2A2D33, UNVISITED = 0xFF1E2126;
+
+    /** The game's own map for the current area, rooms coloured by what's been found. */
+    private void drawGameMap(Canvas c, RectF area, float u) {
+        GameState s = state;
+        GameMap.Link here = gameMap.links.get(s.roomId());
+        GameMap.Set set = here.set;
+        float[] p = GameMap.toMap(here, s.x, s.z);
+        float fit = Math.min(area.width() / set.bounds.width(), area.height() / set.bounds.height());
+        float auto = Math.max(area.width() / VIEW_WIDTH, fit);
+        // pinched: from a little smaller than the whole area up to 8 times closer
+        float scale = Math.max(Math.min(fit * 0.9f, auto), Math.min(auto * 8, auto * zoom));
+        zoom = scale / auto;
+        float cx = p != null ? p[0] : here.entry.bounds.centerX();
+        float cy = p != null ? p[1] : here.entry.bounds.centerY();
+        if (!follow) { cx = viewX; cy = viewY; }
+        // keep the view inside the map where possible
+        float halfW = area.width() / scale / 2, halfH = area.height() / scale / 2;
+        cx = clamp(cx, set.bounds.left + halfW, set.bounds.right - halfW, set.bounds.centerX());
+        cy = clamp(cy, set.bounds.top + halfH, set.bounds.bottom - halfH, set.bounds.centerY());
+        if (!follow) { viewX = cx; viewY = cy; }
+        drawnScale = scale; drawnX = cx; drawnY = cy; flipY = false;
+        m.reset();
+        m.postTranslate(-cx, -cy);
+        m.postScale(scale, scale);
+        m.postTranslate(area.centerX(), area.centerY());
+
+        c.save();
+        c.clipRect(area);
+        c.concat(m);
+        fill.setColor(BACKDROP);
+        c.drawPath(set.backdrop, fill);
+        // Bigger rooms first, so a room inside another (R100 inside R101) isn't painted over.
+        for (GameMap.Entry en : set.drawOrder) {
+            List<String> ids = entryRooms.get(en);
+            boolean seen = false;
+            int left = 0;
+            if (ids != null) for (String id : ids) {
+                if (progress.visited.contains(id)) {
+                    seen = true;
+                    MapData.Room r = map.rooms.get(id);
+                    if (r != null) left = Math.max(left, MapData.itemsLeft(r, s));
+                }
+            }
+            int base = !seen ? UNVISITED : left > 0 ? ITEMS_LEFT : CLEARED;
+            boolean current = en == here.entry;
+            fill.setColor(shade(base, 0.55f));
+            c.drawPath(en.edge, fill);
+            fill.setColor(current ? lighten(base, 0.25f) : base);
+            c.drawPath(en.floor, fill);
+            fill.setColor(seen ? lighten(base, 0.6f) : 0xFF3A3F46);
+            c.drawPath(en.detail, fill);
+        }
+        c.restore();
+        drawDoors(c, set, u);
+
+        if (p != null) {
+            float[] q = {p[0], p[1]};
+            m.mapPoints(q);
+            float pulse = (SystemClock.uptimeMillis() % 1000) / 1000f;
+            fill.setColor(PLAYER);
+            fill.setAlpha((int) (120 * (1 - pulse)));
+            c.drawCircle(q[0], q[1], 1.5f * u + 2.5f * u * pulse, fill);
+            fill.setAlpha(255);
+            c.drawCircle(q[0], q[1], 1.5f * u, fill);
+        }
+    }
+
+    /** On the game's map: each doorway of the explored rooms in the shape of the game's own
+     *  door icon (a bar across it), red while locked, yellow when it opens (no lock, or
+     *  unlocked). A doorway is in the door lists of both rooms it joins, and some rooms list one
+     *  more than once (set under different conditions): those become one, locked if any of
+     *  them is. A doorway the game's map has no icon for gets a bar along the door's area. */
+    private void drawDoors(Canvas c, GameMap.Set set, float u) {
+        GameState s = state;
+        // Per pair of rooms, per room: its markers {x, y, locked, wide}, duplicates merged.
+        Map<String, Map<String, java.util.List<float[]>>> pairs = new java.util.HashMap<>();
+        for (Map.Entry<String, GameMap.Link> e : gameMap.links.entrySet()) {
+            GameMap.Link l = e.getValue();
+            if (l.set != set || !progress.visited.contains(e.getKey())) continue;
+            MapData.Room room = map.rooms.get(e.getKey());
+            if (room == null) continue;
+            for (MapData.Door d : room.doors) {
+                int st = MapData.doorState(d, s);
+                if (st == MapData.DOOR_ABSENT) continue;
+                float[] q = GameMap.toMap(l, (d.rect[0] + d.rect[2]) / 2, (d.rect[1] + d.rect[3]) / 2);
+                if (q == null) continue;
+                String a = room.id, b = d.target == null ? "" : d.target;
+                java.util.List<float[]> mine = pairs.computeIfAbsent(a.compareTo(b) < 0 ? a + ">" + b : b + ">" + a,
+                        k -> new java.util.HashMap<>()).computeIfAbsent(a, k -> new java.util.ArrayList<>());
+                float[] k = {q[0], q[1], st == MapData.DOOR_LOCKED ? 1 : 0,
+                        Math.abs(d.rect[2] - d.rect[0]) >= Math.abs(d.rect[3] - d.rect[1]) ? 1 : 0};
+                float[] near = nearest(mine, k, DOOR_SAME_PX);
+                if (near != null) near[2] = Math.max(near[2], k[2]);
+                else mine.add(k);
+            }
+        }
+        // Each doorway once, then onto the game's icon for it.
+        Map<GameMap.DoorIcon, Boolean> icons = new java.util.LinkedHashMap<>();
+        java.util.List<float[]> bars = new java.util.ArrayList<>();
+        for (Map<String, java.util.List<float[]>> sides : pairs.values()) {
+            java.util.Iterator<java.util.List<float[]>> it = sides.values().iterator();
+            java.util.List<float[]> one = it.next(), other = it.hasNext() ? new java.util.ArrayList<>(it.next()) : null;
+            java.util.List<float[]> doorways = new java.util.ArrayList<>();
+            for (float[] k : one) {
+                // The same doorway seen from the other room: its nearest marker there.
+                float[] o = other == null ? null : nearest(other, k, Float.MAX_VALUE);
+                if (o != null) {
+                    other.remove(o);
+                    k = new float[]{(k[0] + o[0]) / 2, (k[1] + o[1]) / 2, Math.max(k[2], o[2]), k[3]};
+                }
+                doorways.add(k);
+            }
+            if (other != null) doorways.addAll(other);
+            for (float[] k : doorways) {
+                GameMap.DoorIcon icon = nearestIcon(set, k[0], k[1]);
+                if (icon == null) { bars.add(k); continue; }
+                Boolean locked = icons.get(icon);
+                icons.put(icon, (locked != null && locked) || k[2] > 0);
+            }
+        }
+        float scale = m.mapRadius(1);                       // screen pixels per map pixel
+        // at least about a finger-tip line thick, however far out the map is
+        float grow = Math.max(1, 0.9f * u / (2 * scale));
+        c.save();
+        c.concat(m);
+        stroke.setColor(DOOR_EDGE);
+        stroke.setStrokeWidth(0.6f * u / scale / grow);
+        for (Map.Entry<GameMap.DoorIcon, Boolean> e : icons.entrySet()) {
+            RectF b = e.getKey().bounds;
+            c.save();
+            c.scale(grow, grow, b.centerX(), b.centerY());
+            fill.setColor(e.getValue() ? DOOR_LOCKED : DOOR_UNLOCKED);
+            c.drawPath(e.getKey().path, stroke);            // its outer half stays as an outline
+            c.drawPath(e.getKey().path, fill);
+            c.restore();
+        }
+        for (float[] k : bars) {
+            float hw = k[3] > 0 ? 2 : 1, hh = k[3] > 0 ? 1 : 2;  // 4 x 2 map pixels, like the game's
+            c.save();
+            c.scale(grow, grow, k[0], k[1]);
+            tmp.set(k[0] - hw, k[1] - hh, k[0] + hw, k[1] + hh);
+            fill.setColor(k[2] > 0 ? DOOR_LOCKED : DOOR_UNLOCKED);
+            c.drawRect(tmp, stroke);
+            c.drawRect(tmp, fill);
+            c.restore();
+        }
+        c.restore();
+    }
+
+    private static GameMap.DoorIcon nearestIcon(GameMap.Set set, float x, float y) {
+        GameMap.DoorIcon best = null;
+        double bd = DOOR_ICON_PX;
+        for (GameMap.DoorIcon d : set.doorIcons) {
+            double dist = Math.hypot(d.bounds.centerX() - x, d.bounds.centerY() - y);
+            if (dist <= bd) { bd = dist; best = d; }
+        }
+        return best;
+    }
+
+    /** The marker in the list nearest to k, if within max map pixels. */
+    private static float[] nearest(java.util.List<float[]> list, float[] k, float max) {
+        float[] best = null;
+        double bd = max;
+        for (float[] o : list) {
+            double d = Math.hypot(o[0] - k[0], o[1] - k[1]);
+            if (d <= bd) { bd = d; best = o; }
+        }
+        return best;
+    }
+
+    private static float clamp(float v, float lo, float hi, float mid) {
+        return lo > hi ? mid : Math.max(lo, Math.min(hi, v));
+    }
+
+    private static int shade(int col, float f) {
+        return Color.argb(Color.alpha(col), (int) (Color.red(col) * f), (int) (Color.green(col) * f), (int) (Color.blue(col) * f));
+    }
+
+    private static int lighten(int col, float f) {
+        return Color.argb(Color.alpha(col), (int) (Color.red(col) + (255 - Color.red(col)) * f),
+                (int) (Color.green(col) + (255 - Color.green(col)) * f), (int) (Color.blue(col) + (255 - Color.blue(col)) * f));
+    }
+
+    private RectF roomBounds(MapData.Room r) {
+        RectF b = null;
+        if (r.hasBounds()) b = new RectF(r.minX + r.offX, r.minZ + r.offZ, r.maxX + r.offX, r.maxZ + r.offZ);
+        Set<Long> cells = progress.trail.get(r.id);
+        if (cells != null) for (long cell : cells) {
+            float x = Progress.cellX(cell) * (float) Progress.CELL + r.offX, z = Progress.cellZ(cell) * (float) Progress.CELL + r.offZ;
+            if (b == null) b = new RectF(x, z, x + Progress.CELL, z + Progress.CELL);
+            else b.union(x, z, x + Progress.CELL, z + Progress.CELL);
+        }
+        return b;
+    }
+
+    /** The room's floor as one outline (rectangles merged), in world units, drawn through the map transform. */
+    private void drawRoom(Canvas c, MapData.Room r, Paint paint) {
+        Path local = roomPaths.get(r.id);
+        if (local == null) {
+            local = new Path();
+            for (int[] f : r.floor) {
+                Path p = new Path();
+                p.addRect(f[0], f[1], f[2], f[3], Path.Direction.CW);
+                local.op(p, Path.Op.UNION);
+            }
+            roomPaths.put(r.id, local);
+        }
+        Path world = new Path(local);
+        Matrix mm = new Matrix(m);
+        mm.preTranslate(r.offX, r.offZ);
+        world.transform(mm);
+        c.drawPath(world, paint);
+    }
+
+    // ---------------------------------------------------------------- status strip
+
+    private void drawStatusStrip(Canvas c, RectF area, float u) {
+        GameState s = state != null && state.inPlay() ? state : null;
+        float split = area.left + area.width() * 0.58f;
+
+        // Room plate
+        RectF plate = new RectF(area.left, area.top, split - 2 * u, area.top + area.height() * 0.42f);
+        fill.setColor(PANEL);
+        c.drawRoundRect(plate, 1.5f * u, 1.5f * u, fill);
+        text.setColor(TEXT);
+        String room = s == null ? "—" : roomTitle(s);
+        fitText(room, plate.width() - 5 * u, plate.height() * 0.42f);
+        c.drawText(room, plate.left + 2.5f * u, plate.centerY() + text.getTextSize() * 0.35f, text);
+
+        // Health: status pill + heartbeat line
+        RectF hr = new RectF(area.left, plate.bottom + 2 * u, split - 2 * u, area.bottom);
+        int col = DIM;
+        String label = "—";
+        int status = -1;
+        if (s != null) {
+            status = s.status();     // the game's own bands: >100, >40, >20, poison, virus
+            switch (status) {
+                case GameState.FINE: col = FINE; label = "Fine"; break;
+                case GameState.CAUTION: col = CAUTION; label = "Caution"; break;
+                case GameState.CAUTION_LOW: col = CAUTION_LOW; label = "Caution"; break;
+                case GameState.POISON: col = POISON; label = "Poison"; break;
+                case GameState.VIRUS: col = POISON; label = "Virus"; break;
+                default: col = DANGER; label = "Danger";
+            }
+            if (ecg != null) col = ecgColour(status, 0);
+        }
+        float pillH = Math.min(hr.height() * 0.6f, 9 * u);
+        RectF pill = new RectF(hr.left, hr.centerY() - pillH / 2, hr.left + pillH * 3f, hr.centerY() + pillH / 2);
+        fill.setColor(col);
+        fill.setAlpha(60);
+        c.drawRoundRect(pill, pillH / 2, pillH / 2, fill);
+        fill.setAlpha(255);
+        text.setTextSize(pillH * 0.5f);
+        text.setColor(col);
+        float tw = text.measureText(label);
+        c.drawText(label, pill.centerX() - tw / 2, pill.centerY() + text.getTextSize() * 0.35f, text);
+        drawHeartbeat(c, new RectF(pill.right + 2 * u, hr.top, hr.right, hr.bottom), status, u);
+
+        // Weapon box
+        RectF box = new RectF(split, area.top, area.right, area.bottom);
+        fill.setColor(PANEL);
+        c.drawRoundRect(box, 1.5f * u, 1.5f * u, fill);
+        int[] weapon = null;
+        if (s != null) weapon = s.weapon();
+        text.setColor(DIM);
+        String wn = weapon == null ? "No weapon" : Weapons.name(weapon[0]);
+        fitText(wn, box.width() - 9 * u, box.height() * 0.15f);
+        c.drawText(wn, box.left + 2.5f * u, box.top + box.height() * 0.24f, text);
+        float countW = 0;
+        if (weapon != null && Weapons.showsCount(weapon[0])) {
+            text.setTextSize(box.height() * 0.42f);
+            countW = text.measureText(Integer.toString(weapon[1]));
+        }
+        Bitmap pic = weapon == null ? null : picture(weapon[0]);
+        if (pic != null) {
+            // Left part of the box, under the name; keeps the picture's shape.
+            RectF space = new RectF(box.left + 2.5f * u, box.top + box.height() * 0.32f,
+                    box.right - 4.5f * u - countW, box.bottom - 2.5f * u);
+            float k = Math.min(space.width() / pic.getWidth(), space.height() / pic.getHeight());
+            float pw = pic.getWidth() * k, ph = pic.getHeight() * k;
+            RectF dst = new RectF(space.left, space.centerY() - ph / 2, space.left + pw, space.centerY() + ph / 2);
+            c.drawBitmap(pic, null, dst, picture);
+        }
+        if (weapon != null && Weapons.showsCount(weapon[0])) {
+            String n = Integer.toString(weapon[1]);
+            text.setColor(TEXT);
+            text.setTextSize(box.height() * 0.42f);
+            c.drawText(n, box.right - 2.5f * u - text.measureText(n), box.top + box.height() * 0.68f, text);
+            int ammo = Weapons.ammoFor(weapon[0]);
+            if (ammo >= 0) {
+                int spare = 0;
+                for (int[] slot : s.slots) if (slot[0] == ammo) spare += slot[1];
+                String sp = spare + " spare";
+                text.setColor(DIM);
+                text.setTextSize(box.height() * 0.13f);
+                c.drawText(sp, box.right - 2.5f * u - text.measureText(sp), box.bottom - 2 * u, text);
+            }
+        }
+        // Connection status: small dot in the weapon box's top-right corner (red + label when down)
+        fill.setColor(connected ? FINE : DANGER);
+        float r = 1.1f * u;
+        c.drawCircle(box.right - 2.5f * u, box.top + 2.5f * u, r, fill);
+        if (!connected) {
+            text.setTextSize(2.6f * u);
+            text.setColor(DANGER);
+            String st = "no link";
+            c.drawText(st, box.right - 4.5f * u - text.measureText(st), box.top + 3.4f * u, text);
+        }
+    }
+
+    private String roomTitle(GameState s) {
+        MapData.Room r = map != null ? map.rooms.get(s.roomId()) : null;
+        GameMap.Link l = gameMap != null ? gameMap.links.get(s.roomId()) : null;
+        String t = l != null && l.name != null ? l.name : "Room " + s.roomId();
+        if (r != null) {
+            int left = MapData.itemsLeft(r, s);
+            if (left > 0) t += "  ·  " + left + (left == 1 ? " item" : " items");
+        }
+        return t;
+    }
+
+    // ---------------------------------------------------------------- heartbeat
+    // As the status screen draws it (0x4DE470): a monitor 74 columns wide; a pen moves one
+    // column a game frame from -32 to 80 and starts again; behind it a trail of 32 columns,
+    // each a vertical line <y, height> from the condition's waveform, the newest in the
+    // condition's colour and each older one darker by its fade step (byte arithmetic, as
+    // the game does it). The tables come from the running game (NativeState.heartbeat).
+
+    private static final int ECG_COLUMNS = 74, ECG_TRAIL = 32, ECG_ROWS = 36;
+    private static final int ECG_START = -32, ECG_END = 80;
+    private static final float ECG_FRAME_MS = 1000f / 30f;
+    private static final int MONITOR = 0xFF000000, MONITOR_LINE = 0xFF0A2A10;
+    private byte[] ecg;
+
+    boolean hasHeartbeat() { return ecg != null; }
+    void setHeartbeat(byte[] b) { if (b != null && b.length == 36 + 6 * ECG_COLUMNS * 2) ecg = b; }
+
+    /** The condition's colour `k` columns behind the pen. */
+    private int ecgColour(int status, int k) {
+        int o = status * 6;
+        int r = (ecg[o] & 0xFF) - (ecg[o + 3] & 0xFF) * k;
+        int g = (ecg[o + 1] & 0xFF) - (ecg[o + 4] & 0xFF) * k;
+        int b = (ecg[o + 2] & 0xFF) - (ecg[o + 5] & 0xFF) * k;
+        return 0xFF000000 | (r & 0xFF) << 16 | (g & 0xFF) << 8 | (b & 0xFF);
+    }
+
+    private void drawHeartbeat(Canvas c, RectF r, int status, float u) {
+        float px = Math.min(r.width() / ECG_COLUMNS, r.height() / ECG_ROWS);
+        float w = ECG_COLUMNS * px, h = ECG_ROWS * px;
+        RectF box = new RectF(r.centerX() - w / 2, r.centerY() - h / 2, r.centerX() + w / 2, r.centerY() + h / 2);
+        fill.setColor(MONITOR);
+        c.drawRect(box, fill);
+        fill.setColor(MONITOR_LINE);                         // the monitor's scan lines
+        for (int y = 1; y < ECG_ROWS; y += 2)
+            c.drawRect(box.left, box.top + y * px, box.right, box.top + y * px + px * 0.5f, fill);
+        if (ecg == null || status < 0 || status > 5) return;
+        int cycle = ECG_END - ECG_START + 1;
+        int pen = ECG_START + (int) ((SystemClock.uptimeMillis() / ECG_FRAME_MS) % cycle);
+        int wave = 36 + status * ECG_COLUMNS * 2;
+        for (int i = 0; i < ECG_TRAIL; i++) {
+            int col = pen + i;
+            if (col < 0 || col >= ECG_COLUMNS) continue;
+            int y = ecg[wave + col * 2] & 0xFF, len = ecg[wave + col * 2 + 1] & 0xFF;
+            fill.setColor(ecgColour(status, ECG_TRAIL - 1 - i));
+            c.drawRect(box.left + col * px, box.top + y * px, box.left + (col + 1) * px,
+                    box.top + (y + len + 1) * px, fill);
+        }
+    }
+
+    /** Sets the text size to `max`, or smaller so `s` fits in `width`. */
+    private void fitText(String s, float width, float max) {
+        text.setTextSize(max);
+        float w = text.measureText(s);
+        if (w > width) text.setTextSize(max * width / w);
+    }
+
+    private void centered(Canvas c, String s, RectF r, float size, int color) {
+        text.setTextSize(size);
+        text.setColor(color);
+        c.drawText(s, r.centerX() - text.measureText(s) / 2, r.centerY(), text);
+    }
+}

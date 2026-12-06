@@ -1,0 +1,257 @@
+diff --git a/runtime/win32hle/d3d.c b/runtime/win32hle/d3d.c
+index 57c65bb..e8ed170 100644
+--- a/runtime/win32hle/d3d.c
++++ b/runtime/win32hle/d3d.c
+@@ -478,8 +478,12 @@ static void dv_EndScene(void) {
+         frames++;
+         if (!t0) t0 = now, tris0 = d->tris;
+         else if (now - t0 >= 5000) {
+-            fprintf(stderr, "[d3d] %.1f scenes/s, %u triangles a scene\n", frames * 1000.0 / (now - t0),
+-                    frames ? (d->tris - tris0) / frames : 0);
++            extern double g_prof_tex_ms, g_prof_flush_ms;
++            extern unsigned g_prof_tex_n, g_prof_flush_n;
++            fprintf(stderr, "[d3d] %.1f scenes/s, %u triangles a scene; a scene: %.1f ms remaking %.2f textures, %.1f ms drawing in %.1f flushes\n",
++                    frames * 1000.0 / (now - t0), frames ? (d->tris - tris0) / frames : 0,
++                    g_prof_tex_ms / frames, (double)g_prof_tex_n / frames, g_prof_flush_ms / frames, (double)g_prof_flush_n / frames);
++            g_prof_tex_ms = g_prof_flush_ms = 0, g_prof_tex_n = g_prof_flush_n = 0;
+             t0 = now, frames = 0, tris0 = d->tris;
+         }
+     }
+diff --git a/runtime/win32hle/d3d_raster.c b/runtime/win32hle/d3d_raster.c
+index 86c5312..8b8daad 100644
+--- a/runtime/win32hle/d3d_raster.c
++++ b/runtime/win32hle/d3d_raster.c
+@@ -70,7 +70,10 @@ uint32_t d3d_pack(const surf_t *s, float r, float g, float b, float a) {
+ static void fmt_of(const surf_t *s, rfmt_t *f) {
+     uint32_t m[4];
+     masks_of(s, &m[0], &m[1], &m[2], &m[3]);
+-    for (int i = 0; i < 4; i++) f->mask[i] = m[i], f->sh[i] = shift_of(m[i]), f->bits[i] = bits_of(m[i]);
++    for (int i = 0; i < 4; i++) {
++        f->mask[i] = m[i], f->sh[i] = shift_of(m[i]), f->bits[i] = bits_of(m[i]);
++        f->scale[i] = f->bits[i] ? 1.0f / (float)((1u << f->bits[i]) - 1) : 0.0f;
++    }
+ }
+ static inline uint32_t fmt_pack(const rfmt_t *f, const float c[4]) {
+     uint32_t v = 0;
+@@ -82,12 +85,23 @@ static inline uint32_t fmt_pack(const rfmt_t *f, const float c[4]) {
+     return v;
+ }
+ static inline void fmt_unpack(const rfmt_t *f, uint32_t v, float c[4]) {
+-    for (int i = 0; i < 4; i++)
+-        c[i] = f->bits[i] ? (float)((v & f->mask[i]) >> f->sh[i]) / (float)((1u << f->bits[i]) - 1) : 1.0f;
++    for (int i = 0; i < 4; i++)                          /* a multiply, not a divide: this runs for every blended pixel */
++        c[i] = f->bits[i] ? (float)((v & f->mask[i]) >> f->sh[i]) * f->scale[i] : 1.0f;
+ }
++/* HLE_D3DFPS's breakdown: time remaking texture caches and drawing queued triangles. */
++#include <time.h>
++double g_prof_tex_ms, g_prof_flush_ms;
++unsigned g_prof_tex_n, g_prof_flush_n;
++static double prof_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6; }
+ /* The texture as ARGB8888, remade when its pixels or key have changed. */
++static void tex_cache_build(surf_t *t);
+ static void tex_cache(surf_t *t) {
+     if (t->argb && t->argb_gen == t->gen && t->argb_w == t->w && t->argb_h == t->h) return;
++    double t0 = prof_now();
++    tex_cache_build(t);
++    g_prof_tex_ms += prof_now() - t0, g_prof_tex_n++;
++}
++static void tex_cache_build(surf_t *t) {
+     size_t n = (size_t)t->w * (size_t)t->h;
+     if (t->argb && (t->argb_w != t->w || t->argb_h != t->h)) {   /* resized (SetSurfaceDesc): a new cache */
+         free(t->argb), free(t->keyed);
+@@ -282,15 +296,26 @@ void d3d_raster_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b,
+     if (y1 > st->clip_b) y1 = st->clip_b;
+     if (x0 >= x1 || y0 >= y1) return;
+     /* What is interpolated, each divided by w (times rhw) so it is linear in
+-     * screen space; z is linear in screen space as it is. */
++     * screen space; z is linear in screen space as it is. Only what this
++     * state reads is interpolated: colour always, specular, fog and the
++     * texture coordinates when they are used. When the three rhw are the
++     * same (a screen-space quad: backgrounds, sprites, the movie) there is
++     * nothing to correct, and the per-pixel divide goes. */
+     const rvert_t *v[3] = { a, b, c };
+     float att[3][12], rhw[3];
++    int use[10], nuse = 0;
++    for (int k = 0; k < 4; k++) use[nuse++] = k;
++    if (st->specular) for (int k = 4; k < 7; k++) use[nuse++] = k;
++    if (st->fog) use[nuse++] = 7;
++    if (st->tex) use[nuse++] = 8, use[nuse++] = 9;
++    for (int i = 0; i < 3; i++) rhw[i] = v[i]->rhw > 0 && isfinite(v[i]->rhw) ? v[i]->rhw : 1.0f;
++    int affine = fabsf(rhw[0] - rhw[1]) <= rhw[0] * 1e-6f && fabsf(rhw[0] - rhw[2]) <= rhw[0] * 1e-6f;
+     for (int i = 0; i < 3; i++) {
+-        float q = v[i]->rhw > 0 && isfinite(v[i]->rhw) ? v[i]->rhw : 1.0f;
++        float q = affine ? 1.0f : rhw[i];
+         const rvert_t *s = st->flat ? a : v[i];
+-        rhw[i] = q;
+         float in[12] = { s->r, s->g, s->b, s->a, s->sr, s->sg, s->sb, v[i]->fog, v[i]->u, v[i]->v, 0, 0 };
+         for (int k = 0; k < 10; k++) att[i][k] = in[k] * q;
++        if (affine) rhw[i] = 1.0f;
+     }
+     float inv = 1.0f / area;
+     /* Top-left fill rule: an edge's own pixels belong to it when it is a top
+@@ -302,20 +327,58 @@ void d3d_raster_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b,
+         int topleft = (dy < 0) || (dy == 0 && dx > 0);
+         bias[i] = topleft ? 0 : -1e-6f;
+     }
+-    /* Each edge function is linear in x: step it along the row. */
++    /* Each edge function is linear in x: step it along the row. So is every
++     * attribute (times rhw), rhw itself and z: each a plane, its value at the
++     * row's first pixel from the barycentrics, then a step per pixel. */
+     float e0dx = -(c->y - b->y), e1dx = -(a->y - c->y), e2dx = -(b->y - a->y);
++    float edx[3] = { e0dx, e1dx, e2dx };
++    float adx[10], qdx = (e0dx * rhw[0] + e1dx * rhw[1] + e2dx * rhw[2]) * inv;
++    for (int n = 0; n < nuse; n++) {
++        int k = use[n];
++        adx[k] = (e0dx * att[0][k] + e1dx * att[1][k] + e2dx * att[2][k]) * inv;
++    }
+     for (int y = y0; y < y1; y++) {
+         float py = (float)y + 0.5f, px = (float)x0 + 0.5f;
+-        float w0 = edge(b->x, b->y, c->x, c->y, px, py);
+-        float w1 = edge(c->x, c->y, a->x, a->y, px, py);
+-        float w2 = edge(a->x, a->y, b->x, b->y, px, py);
+-        for (int x = x0; x < x1; x++, w0 += e0dx, w1 += e1dx, w2 += e2dx) {
+-            if (w0 + bias[0] < 0 || w1 + bias[1] < 0 || w2 + bias[2] < 0) continue;
+-            float b0 = w0 * inv, b1 = w1 * inv, b2 = w2 * inv;
+-            float q = b0 * rhw[0] + b1 * rhw[1] + b2 * rhw[2];
+-            float rq = q != 0 ? 1.0f / q : 0, out[12];
+-            for (int k = 0; k < 10; k++) out[k] = (b0 * att[0][k] + b1 * att[1][k] + b2 * att[2][k]) * rq;
+-            shade(st, x, y, b0 * a->z + b1 * b->z + b2 * c->z, out);
++        float w[3] = { edge(b->x, b->y, c->x, c->y, px, py), edge(c->x, c->y, a->x, a->y, px, py),
++                       edge(a->x, a->y, b->x, b->y, px, py) };
++        /* The row's span inside all three edges, found from each edge's
++         * crossing and widened by a pixel: the exact test below still
++         * decides each pixel, this only skips the box's empty ends. */
++        int sx0 = x0, sx1 = x1;
++        for (int i = 0; i < 3; i++) {
++            float w0 = w[i] + bias[i];
++            if (edx[i] > 0) {
++                if (w0 < 0) { float t = -w0 / edx[i]; if (t > (float)(x1 - x0)) { sx0 = x1; break; } int s = x0 + (int)t - 1; if (s > sx0) sx0 = s; }
++            } else if (edx[i] < 0) {
++                if (w0 < 0) { sx1 = x0; break; }
++                float t = w0 / -edx[i];
++                if (t < (float)(x1 - x0)) { int e = x0 + (int)t + 2; if (e < sx1) sx1 = e; }
++            } else if (w0 < 0) { sx1 = x0; break; }
++        }
++        if (sx0 < x0) sx0 = x0;
++        if (sx1 > x1) sx1 = x1;
++        if (sx0 >= sx1) continue;
++        float skip = (float)(sx0 - x0);
++        float w0 = w[0] + e0dx * skip, w1 = w[1] + e1dx * skip, w2 = w[2] + e2dx * skip;
++        float b0 = w0 * inv, b1 = w1 * inv, b2 = w2 * inv;
++        float q = b0 * rhw[0] + b1 * rhw[1] + b2 * rhw[2];
++        float az = a->z * inv, bz = b->z * inv, cz = c->z * inv;
++        float av[10], out[12] = { 0 };
++        for (int n = 0; n < nuse; n++) {
++            int k = use[n];
++            av[k] = b0 * att[0][k] + b1 * att[1][k] + b2 * att[2][k];
++        }
++        for (int x = sx0; x < sx1; x++) {
++            if (w0 + bias[0] >= 0 && w1 + bias[1] >= 0 && w2 + bias[2] >= 0) {
++                if (affine) for (int n = 0; n < nuse; n++) out[use[n]] = av[use[n]];
++                else {
++                    float rq = q != 0 ? 1.0f / q : 0;
++                    for (int n = 0; n < nuse; n++) out[use[n]] = av[use[n]] * rq;
++                }
++                shade(st, x, y, w0 * az + w1 * bz + w2 * cz, out);   /* z exact, as the depth test wants */
++            }
++            w0 += e0dx, w1 += e1dx, w2 += e2dx, q += qdx;
++            for (int n = 0; n < nuse; n++) av[use[n]] += adx[use[n]];
+         }
+     }
+ }
+@@ -350,11 +413,15 @@ static int g_ncmd, g_cap_cmd, g_nstate, g_cap_state;
+ 
+ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t g_go = PTHREAD_COND_INITIALIZER, g_done = PTHREAD_COND_INITIALIZER;
+-static int g_nthreads, g_job, g_pending, g_top, g_height;
++static int g_nthreads, g_job, g_pending, g_top, g_height, g_nbands;
++static int g_next;                                       /* the next strip to draw, taken atomically */
+ 
+-static void run_band(int band) {
+-    int bands = g_nthreads + 1;
+-    int y0 = g_top + g_height * band / bands, y1 = g_top + g_height * (band + 1) / bands;
++/* Strips, not one band a thread: a phone's cores differ (the Thor: one fast,
++ * four middling, three slow), and with equal bands every frame waits for the
++ * slowest. Each thread takes the next strip as it finishes one, so the fast
++ * cores draw more of the screen. */
++#define STRIP_ROWS 16
++static void run_rows(int y0, int y1) {
+     rstate_t st;
+     int last = -1;
+     for (int i = 0; i < g_ncmd; i++) {
+@@ -370,14 +437,24 @@ static void run_band(int band) {
+         else d3d_raster_triangle(&st, &c->v[0], &c->v[1], &c->v[2]);
+     }
+ }
++static void run_strips(void) {
++    for (;;) {
++        int k = __atomic_fetch_add(&g_next, 1, __ATOMIC_RELAXED);
++        if (k >= g_nbands) return;
++        int y0 = g_top + k * STRIP_ROWS, y1 = y0 + STRIP_ROWS;
++        if (y1 > g_top + g_height) y1 = g_top + g_height;
++        run_rows(y0, y1);
++    }
++}
+ static void *worker(void *arg) {
+-    int band = (int)(intptr_t)arg, seen = 0;
++    (void)arg;
++    int seen = 0;
+     for (;;) {
+         pthread_mutex_lock(&g_mu);
+         while (g_job == seen) pthread_cond_wait(&g_go, &g_mu);
+         seen = g_job;
+         pthread_mutex_unlock(&g_mu);
+-        run_band(band);
++        run_strips();
+         pthread_mutex_lock(&g_mu);
+         if (--g_pending == 0) pthread_cond_signal(&g_done);
+         pthread_mutex_unlock(&g_mu);
+@@ -431,6 +508,7 @@ void d3d_raster_submit_line(const rstate_t *st, const rvert_t *a, const rvert_t
+ }
+ void d3d_raster_flush(void) {
+     if (!g_ncmd) return;
++    double t0 = prof_now();
+     pool();
+     int top = 1 << 30, bottom = 0;
+     for (int i = 0; i < g_nstate; i++) {
+@@ -438,21 +516,21 @@ void d3d_raster_flush(void) {
+         if (g_states[i].clip_b > bottom) bottom = g_states[i].clip_b;
+     }
+     g_top = top, g_height = bottom > top ? bottom - top : 0;
+-    if (g_nthreads && g_height >= 64) {
++    g_nbands = (g_height + STRIP_ROWS - 1) / STRIP_ROWS;
++    g_next = 0;
++    if (g_nthreads && g_nbands > 1) {
+         pthread_mutex_lock(&g_mu);
+         g_pending = g_nthreads;
+         g_job++;
+         pthread_cond_broadcast(&g_go);
+         pthread_mutex_unlock(&g_mu);
+-        run_band(0);
++        run_strips();                                    /* the caller draws strips too */
+         pthread_mutex_lock(&g_mu);
+         while (g_pending) pthread_cond_wait(&g_done, &g_mu);
+         pthread_mutex_unlock(&g_mu);
+     } else {
+-        int keep = g_nthreads;
+-        g_nthreads = 0;                                  /* one band: all of it */
+-        run_band(0);
+-        g_nthreads = keep;
++        run_rows(g_top, g_top + g_height);
+     }
+     g_ncmd = 0, g_nstate = 0;
++    g_prof_flush_ms += prof_now() - t0, g_prof_flush_n++;
+ }
+diff --git a/runtime/win32hle/d3d_raster.h b/runtime/win32hle/d3d_raster.h
+index 9ddb588..6c2f27e 100644
+--- a/runtime/win32hle/d3d_raster.h
++++ b/runtime/win32hle/d3d_raster.h
+@@ -18,7 +18,7 @@ typedef struct {
+ /* What a triangle is drawn with: the device's render and texture-stage
+  * states, read out by d3d.c. */
+ /* A pixel format, decoded once: each channel's shift and width. */
+-typedef struct { int sh[4], bits[4]; uint32_t mask[4]; } rfmt_t;
++typedef struct { int sh[4], bits[4]; uint32_t mask[4]; float scale[4]; } rfmt_t;   /* scale: 1 / channel max */
+ 
+ typedef struct {
+     surf_t *target, *zbuf, *tex;

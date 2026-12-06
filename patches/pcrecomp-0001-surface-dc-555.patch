@@ -1,0 +1,44 @@
+diff --git a/runtime/win32hle/ddraw.c b/runtime/win32hle/ddraw.c
+index a5ed04c..4884e2d 100644
+--- a/runtime/win32hle/ddraw.c
++++ b/runtime/win32hle/ddraw.c
+@@ -648,7 +648,13 @@ static void sf_GetDC(void) {
+     ACCESS();
+     surf_t *s = S(A32(0));
+     TOUCH(s);
+-    if (A32(1)) MEM32(A32(1)) = hle_gdi_surface_dc(s->px, s->w, s->h, s->pitch, s->bpp);
++    if (A32(1)) {
++        uint32_t dc = hle_gdi_surface_dc(s->px, s->w, s->h, s->pitch, s->bpp);
++        /* GDI draws into the surface in its own format: a 1555 or 555 texture is
++         * 5-5-5, not the 5-6-5 a 16bpp display would be. */
++        if (s->bpp == 16 && s->gmask == 0x03E0) hle_gdi_dc_set_555(dc, 1);
++        MEM32(A32(1)) = dc;
++    }
+     RET(DD_OK, 2);
+ }
+ static void sf_GetOverlayPosition(void) { RET(DDERR_UNSUPPORTED, 3); }
+diff --git a/runtime/win32hle/gdidc.c b/runtime/win32hle/gdidc.c
+index db87df8..8754d54 100644
+--- a/runtime/win32hle/gdidc.c
++++ b/runtime/win32hle/gdidc.c
+@@ -66,6 +66,8 @@ uint32_t hle_gdi_surface_dc(uint8_t *px, int w, int h, int pitch, int bpp) {
+     return d;
+ }
+ void hle_gdi_release_dc(uint32_t h) { dc_t *x = DC(h); if (x) x->used = 0; }
++/* A 16bpp surface DC whose pixels are 5-5-5 (a texture made ARGB 1555 or RGB 555). */
++void hle_gdi_dc_set_555(uint32_t h, int on) { dc_t *x = DC(h); if (x) x->is555 = on != 0; }
+ 
+ /* The window surface: the pixels a GDI game's window DCs (GetDC, BeginPaint)
+  * draw into, set by the host at the display mode's size. There is one, for
+diff --git a/runtime/win32hle/win32hle.h b/runtime/win32hle/win32hle.h
+index 240ed24..6d4aba0 100644
+--- a/runtime/win32hle/win32hle.h
++++ b/runtime/win32hle/win32hle.h
+@@ -299,6 +299,7 @@ extern const win32hle_shim win32hle_module[];         /* modules, resources, cur
+ extern const win32hle_shim win32hle_gdi32[];
+ extern const win32hle_shim win32hle_gdidc[];          /* DCs, fonts, text (SDL2_ttf) */
+ uint32_t hle_gdi_surface_dc(uint8_t *px, int w, int h, int pitch, int bpp);   /* a DC drawing into those pixels */
++void     hle_gdi_dc_set_555(uint32_t dc, int on);   /* its 16bpp pixels are 5-5-5, not 5-6-5 */
+ /* A GDI game's screen: the pixels its window DCs (GetDC, BeginPaint) draw
+  * into, at the display mode's size; screen.c shows them when there is no
+  * DirectDraw primary. seq changes when they may have. */

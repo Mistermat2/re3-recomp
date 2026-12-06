@@ -1,0 +1,181 @@
+# RE3 (1999 PC, GOG) static recompilation for Android: feasibility
+
+Goal: like ff8-recomp-android, turn the user's own `ResidentEvil3.exe` into a native ARM64
+Android build for the AYN Thor, with the bottom-screen tracker built in. No game code or data
+is ever shipped: everything generated from the user's files stays in `gen/` and `out/`
+(git-ignored) and on their own devices.
+
+Checked 2026-12-05 against the GOG build (`SizeOfImage` 0x667000), using llvm-objdump and
+small scripts; no third-party tools downloaded yet.
+
+## The executable
+
+| Item | Value |
+|---|---|
+| Format | PE32, image base 0x400000, no ASLR, not packed (normal `.text/.rdata/.data/.rsrc`) |
+| Code | `.text` 0x401000–0x50947A, about 1.03 MB |
+| Directly called functions | 2,162 (plus table-only ones, e.g. 144 script handlers at 0x51BF50) |
+| Indirect calls | 2,051 (DirectX COM vtables, game function tables) |
+| Switch jump tables | 382 (`jmp *table(,reg,4)`) |
+| x87 FPU | 1,326 instructions; MMX none; SSE 2 (likely C runtime) |
+| C++ | none found so far (PS1 C code compiled with MSVC) |
+
+## What it calls into
+
+| Area | API used | Plan |
+|---|---|---|
+| Graphics | DirectDraw 4 + Direct3D 3 (DirectX 6), HAL device, Texture2 | pcrecomp win32hle covers exactly DX6 DDraw/D3D in software; add an OpenGL ES / Vulkan backend for Android (its only GPU backend today is Metal) |
+| Sound | DSOUND.dll loaded at runtime; MS-ADPCM via MSACM (`acmStream*`) | win32hle DirectSound on SDL2; add a small MS-ADPCM decoder behind an `acm*` shim |
+| Movies | DirectShow via COM (`CoCreateInstance`), `zmovie/*.dat` = MPEG-1 program streams | shim the filter graph with an MPEG-1 decoder (pl_mpeg, MIT, single header) |
+| Input | DirectInput (`DirectInputCreateA`, IDirectInputDevice2A, joystick) | win32hle dinput is keyboard/mouse only; add joystick on SDL GameController (Thor buttons) |
+| Windows basics | ~150 KERNEL32/USER32/GDI32 functions, COMCTL32 property sheet (options dialog), IMM32, timeGetTime | win32hle has most; the options dialog can be replaced by a config file |
+
+GOG's own `ddraw.dll`, `dinput.dll` and `dshow.dll` (wrappers) are not needed: the game is
+built against the standard Microsoft APIs.
+
+## Base: pcrecomp (github.com/sp00nznet/pcrecomp, MIT, ~5.7 MB)
+
+The recompiler toolbox behind ff8-recomp-android. Relevant parts: 32-bit PE recursive-descent
+disassembler and lifter to C (with x87), function recovery, a Unicorn diff-tester, `native32`
+(run lifted code against real Windows) and `win32hle` (Win32 + DDraw/D3D 6 + DSound + DInput on
+SDL2). Missing for us: Android, a GLES/Vulkan Direct3D backend, joystick input, DirectShow,
+MSACM.
+
+## Progress
+
+2026-12-05, stage 1 started:
+- pcrecomp cloned to `~/dev-tools/pcrecomp` (commit c15bbe6); capstone 5.0.7 + pefile in `.venv`.
+- `tools/lift.py` lifts the exe (checks it is the GOG build first): 8,111 function entries
+  (2,754 call targets + 4,355 reached only through pointer tables + switch targets), 9 C files
+  (79 MB) and a dispatch table, in about 60 s. One untranslated instruction (`lcall` at
+  0x4F98C9, data decoded as code). No calls to unlifted targets.
+- All generated files compile with llvm-mingw clang for i686 (`-include recomp_funcs.h`).
+- pcrecomp's `native32` runtime is "MSVC x86 only", but its core (`native32.c`, inline asm
+  included) compiles with clang `-fms-extensions -fasm-blocks` and
+  `runtime/compat/clang_msvc_shim.h`. Still failing under clang: `seh32.c`, `reg32.c`,
+  `codepage.c`, `eh32.c`, `dinput32.c`, `palette8.c`, `w32kuser.c` and three files with one
+  error each (`vb6rt.c` is for Visual Basic games and not needed).
+
+2026-12-05, plan changed: the user wants an APK only, so the Windows-only `native32` stage is
+dropped. The APK uses pcrecomp's `win32hle` (based memory, `g_mem_base`, built for arm64 the way
+pcrecomp builds for Linux arm64). It already covers DDraw4 and D3D3 with a multi-threaded software
+rasteriser, DirectSound on SDL2, and DirectInput keyboard and mouse. RE3 still needs: an MSACM
+MS-ADPCM shim, a DirectShow stand-in for the movies (pl_mpeg), the Thor's buttons through
+DInput/SDL GameController, and an SDL_ttf stub (`gdidc.c` and `screen.c` include it).
+Downloads to ask for: Android NDK plus SDK CMake (sdkmanager), SDL2 source (~9 MB) and pl_mpeg.
+The sdkmanager listing for NDK/CMake came back empty; check again before asking.
+
+### APK progress (2026-12-05)
+
+- Build: `tools/build_android.sh` (NDK 29, SDL2 2.32.10 from source, gen/c + win32hle + runtime/host
+  into `libmain.so`), Gradle project in `android/`, `tools/run_thor.sh` builds, installs, runs and
+  pulls `re3.log`, logcat and a screenshot. Game files stay in the app's external files folder.
+- Fixes so far: the task-switch critical section is left by a thread that does not own it
+  (Windows allows that; win32hle did not): `e_LeaveCriticalSection` in `re3_shims.c`. The host must
+  call `hle_screen_open`. GDI drawing into 1555 textures used 565 (`patches/pcrecomp-0001`, applied by
+  the build). MSACM MS-ADPCM decoder in `re3_shims.c`.
+- Controls: `runtime/host/re3_pad.c` turns the Thor's built-in pad ("Odin Controller", SDL game
+  controller) into the keys of bio3.ini's [Keyboard] section; `RE3_PADMAP` in re3.env overrides it.
+  System bars hidden by `GameActivity`.
+- Result: title screen, menus, costume select, the opening text and the first room in play at
+  ~45-48 fps on the Thor, driven by its own buttons.
+- Tracker: the companion's map view (re3-thor-companion's HudView, GameState, MapData, GameMap,
+  Progress, Weapons, copied to `com.re3thor.hud`) runs as a non-focusable `Presentation` on the
+  Thor's bottom screen (display 4, 1240x1080), owned by `GameActivity`. `runtime/host/re3_hud.c`
+  reads the same addresses re3hud.exe read (the lifted game keeps the exe's memory layout) and
+  answers `NativeState.snapshot()` over JNI with re3hud's JSON line, polled every 66 ms. Map files
+  go in the game folder: `mapdata.json`, `gamemap.json`, `items/*.png` (from the companion's `out/`,
+  generated from the user's own game files). Checked live: room name, items left, player dot,
+  health band, equipped handgun and ammo; the controller keeps focus, also after a tap.
+  Long-press twice on the bottom screen clears the explored rooms.
+- Testing aid: `/dev/input/event9` (Odin Controller) is writable from adb, so
+  `sendevent` presses real buttons (`build/press.sh <code>`, A = 304). `input keyevent` is too
+  short for the game to see.
+  `RE3_SETHP=1` in re3.env holds Jill's health at the number in `hp.txt` in the game folder
+  (testing the Caution / Danger displays; a grab can still kill her).
+- Movies: `runtime/host/re3_movie.c` registers `CLSID_AMMultiMediaStream` and answers the
+  objects the game uses (0x411DB0 open, 0x411BA0 sample, 0x411B30 update, 0x412010 copy):
+  IAMMultiMediaStream (Initialize, AddMediaStream, OpenFile, GetFilterGraph, GetMediaStream,
+  SetState, GetTime, Seek), the graph as IBasicAudio (put_Volume), IDirectDrawMediaStream
+  (GetFormat, CreateSample) and IDirectDrawStreamSample (Update: waits for the frame's time on
+  the stream clock, writes it into the game's 16/32-bit system-memory surface, drops frames more
+  than one frame late). pl_mpeg decodes the MPEG-1 streams (zmovie/*.dat, 320x160, 30 fps, MP2
+  sound); the sound goes to the mixer through `hle_audio_stream_*`, decoded 0.35 s ahead.
+  Checked on the Thor: the title-loop movie at boot (431 frames in ~14.4 s), the title after it,
+  the attract demo, and the 90 s opening movie on a new game. Sound confirmed by ear (movies and game).
+  `RE3_MOVIETRACE=1` logs opens, states, seeks and frame counts.
+- Frame rate (fire, explosions, busy rooms): the software rasteriser drew a heavy demo scene in
+  53-58 ms (14-16 fps). `patches/pcrecomp-0002` (applied by the build) steps only the attributes a
+  triangle uses, takes an affine path when the triangle has no perspective, unpacks texels with a
+  multiply instead of a divide, and hands out 16-row strips to the workers from a shared counter
+  instead of fixed bands (the main thread draws too). Now 15-23 ms for 1,100-1,500 triangles, so
+  the game's 30 fps cap holds. `HLE_D3DFPS=1` also prints the time spent remaking textures and drawing.
+  The build now also recompiles runtime files when a runtime header changes (a struct that changed
+  shape in one object but not another drew a black screen).
+- Attract demo never went back to the title: when the demo ends the game kills its task
+  (0x4135E0: set the stop flag, signal the task's event, then spin at 0x41362B until the task's
+  thread clears its handle). win32hle runs one guest thread at a time, and the spin made no call
+  that gives the machine up, so the task thread never ran. pcrecomp's `generate.py` puts a
+  `RECOMP_BACKEDGE()` (a yield every 65,536 loop jumps) before backward jumps, but the `lift32.py`
+  path that `--all` uses did not: `patches/pcrecomp-0003` adds it there (`tools/lift.py` applies the
+  patches before lifting). Checked on the Thor: title movie, title, demo, title movie, title, demo.
+- Tracker: 20B (Cable Car Area, first visit) and 212 had no player dot: some of their doors miss the map's door icons. The companion's export_gamemap.py now gives a room the position of a placed room with the same floor and walls (20B = 70B). Eight more (118, 205, 301, 30A, 40C, 40E, 414, 415) were linked by their own room number but hidden because doors with no icon on the game's map raised their mean door error; they now keep the game's anchor when one door lands on an icon or at least 40% of the floor lands on the outline (all had 45-100%). Only 200/700 (the map entry has no anchor) show without a dot; 30D and 30F are not on the game's map.
+- Tracker heartbeat now drawn as the game's status screen draws it (0x4DE470, updated by 0x45E4E0
+  on the status object at 0xA35EE0): a 74-column monitor; a pen moves one column a frame (30 fps)
+  from -32 to 80; a trail of 32 vertical lines <y, height> from the condition's waveform, the newest
+  in the condition's colour and each older one darker by a per-channel step. Colours (6 x 6 bytes at
+  0x530D6C) and waveforms (74 x 2 bytes through pointers at 0x530D90) are read from the running game
+  over JNI (`NativeState.heartbeat()`), so the app carries no game data. The six conditions are the
+  status function's (0x45E6D0): fine, caution, caution (orange), danger, poison (flag 0x200) and
+  virus (flag 0x100, the sixth label in STMOJIU.TIM; drawn like poison). The sweep speed is the
+  same for all; the waveforms differ.
+- Widescreen: the game draws 4:3 (1024x768) and was shown 1440x1080 with blurred bars. `patches/pcrecomp-0004` adds `hle_screen_fit` (keep aspect, stretch, zoom); the host stretches over the whole 1920x1080 screen by default. `RE3_ASPECT=zoom` in re3.env fills the screen at 4:3 with top and bottom cut off, `RE3_ASPECT=4:3` brings the bars back.
+- Tracker heartbeat checked on the Thor next to the game's own status screen: Caution (orange, HP 30) matches the game's colour and trace; Caution (yellow) and Danger (red) checked on the tracker.
+- Tracker map: drag to move it, pinch to zoom, double-tap or the corner button to fill the whole bottom screen (status strip hidden). After a drag a follow button appears; going through a door also re-centres on Jill. Long-press still clears explored rooms. Built and installed; tried by the user on the Thor: works.
+- Tracker explored rooms: the attract demo no longer counts (system flag 0x10000000 at 0xA5C880, set by the demo loader at 0x451887 after Pdemo0x.dat, tested by room loading at 0x42B0EF), and a new game clears them by itself: the snapshot now sends `demo` and `pickups` (set bits in both item-pickup sets, 0xA62038-0xA6207B); when the game is in stage 1 with no pickups after the tracked game had some, Progress clears. Checked on the Thor: from an empty map, two minutes of the title demo recorded nothing; with a played map, a new game on Easy cleared it and the tracker then showed only Dumpster Alley (10D).
+- Saving went nowhere: saves/bu00.sav and bu10.sav (blank 128 KB cards, as in the GOG folder) were pushed over adb, so they belonged to the shell user and were read-only to the app; the game's open for writing failed. Fixed on the Thor by replacing them with app-owned copies (same bytes); the host now does the same at start (`own_saves` in re3_main.c) for any save file it cannot write. Installed.
+- Tracker map per save: when a save file in saves/ changes, the tracker keeps a copy of the explored map under the fingerprint of the last in-play state (room, exact position, health, item pickup flags; the inventory is left out because an ink ribbon may be used up); whenever the state changes in play it looks for a copy matching it and brings it back. Copies live in the app's files/saves (200 kept). Checked on the Thor by the user: loading the 17:22 save brought back that save's map (100, 101, 10D). A first try after a game over didn't match while the lookup was limited to 3 s after leaving the title; it is no longer tied to that (installed).
+- Soft reset: hold Select + Start for 2 s and the app starts again at the title screen (the game has no way back short of a game over). GameActivity closes the tracker (which saves its map), starts RestartActivity in its own process (`:restart`), and ends its process; RestartActivity waits for it to be gone and launches the game. Installed and checked on the Thor: the game is back about 0.3 s after the reset fires (then its usual start to the title); the user tried it several times.
+- Tracker door locks: the game's door function (0x45B430) tests bit 0x80 of the door's lock byte (door data +0x0F), then flag group 9 (0xA620FC) bit `lock & 0x3F` (0x426AB0; set by 0x426A60 when unlocked). The key byte (+0x10) is an item id, 0xFE (unlocks from this side), 0xFF (locked from the other side) or 0 (an event opens it). The companion's export_mapdata.py now writes `lock`, `key` and the door's script conditions (`when`) into mapdata.json (39 lockable doors; otherwise identical to the previous export); the snapshot sends group 9. Every door of the explored rooms is marked on both maps: red while locked, blue when it opens (no lock, or unlocked); doors whose script conditions are false are left out. (First version marked only doors with a lock.) Installed and checked on the Thor: after loading the Warehouse save, the warehouse exit to 102 (lock 6, Warehouse Key) shows red on the game map; the save's map copy was brought back on the load. Blue (an unlocked door) not seen yet.
+- Tracker door markers came in pairs: a doorway is in the door lists of both rooms it joins (their two markers land 0-9 map pixels apart, a few 11-21), and some rooms list a doorway more than once (set under different conditions, 0-9 px apart). Now one room's markers within 10 px are merged, then each is paired with the nearest marker of the other room's side; a merged marker is red if any part is locked. Separate doorways between the same two rooms (33-94 px apart) stay separate. Installed and checked on the Thor: one marker per doorway on Business Main Street and the rooms off it.
+- Black top screen (seen once, after an install at 20:09): the game ran (its attract demo played) and its SurfaceView got frames, but SurfaceFlinger had the SurfaceView hidden. The window's own first frame failed (Adreno "UpdateCurrentBuffer: Map memory failed", then EGL_BAD_SURFACE, "Surface lost, forcing relayout"), and it failed again on every redraw (focus changes too). Earlier launches drew fine. GameActivity now watches for the window's first drawn frame (frame metrics); if none within 5 s while it has focus, it restarts through RestartActivity (at most twice, then gives up and opens the tracker). The tracker now opens after that first frame instead of together with the window. findDisplay skips private displays and prefers one that is on (Lime3DS keeps a hidden presentation display). Installed: the next launch drew normally (SurfaceView shown, opening text on the top screen) and the tracker opened after the first frame; the restart itself has not been needed yet.
+- Tracker: the door from 103 to 105 is locked in the game but showed blue. It is a four-corner door (opcode 0x62), and rdt_scan.py read only its corners and target: its door data (the same as 0x61's, after the corners, so the lock byte is at script+37) was skipped. Now read: 9 of 37 four-corner doors are lockable (103/105 and 11E/120 lock 28, 106/107/121 lock 29, 621 to 60F lock 0); the new mapdata.json differs from the previous one only in those 9 doors. Pushed to the Thor; the tracker reads it when it opens. Checked: that door shows red.
+- Tracker doors drawn like the game's map: MAP_U.MAP's door icons are 7x6 cells at v=248 of the map sheet, six shapes (short and long upright bars, short and long flat bars, two diagonals). export_gamemap.py now writes each room entry's `door_icons` (the icon's own pixels as rectangles); added to the existing gamemap.json (everything else identical, room names kept). Each merged doorway takes the icon within 6 map px (379 of 404 doors land on one), otherwise a 4x2 bar along the door area's longer side; drawn with a dark outline, at least about 0.9u thick when zoomed out. Colours now yellow (opens) and red (locked), as asked. The per-room map draws bars too. Installed and checked on the Thor (user: looks good): upright bars at the warehouse doors, diagonal ones on Business Main Street, and the 103 to 105 door red.
+- Still to do: fire and explosion scenes in play, a longer play test (saves, room changes,
+  item box, map), the remaining movies (ins01-09, endings).
+
+Old next step (Windows, dropped): write the host (`main`, `native32_init/map/bind/call_guest`, manual lookups), fix or
+leave out the failing runtime files, link, and boot the game to its title screen on Windows.
+Fallback if clang can't carry native32: Visual Studio 2022 Build Tools (several GB).
+
+## Stages
+
+1. **Lift and run on Windows** (`native32`): recompile the exe to C, build for x86 Windows,
+   link against the real DirectX. Proves the translation. Done when the game boots and plays
+   R100–R10D like the original.
+2. **Portable runtime** (`win32hle` on SDL2, still on Windows): replace DirectX, DirectShow and
+   MSACM. Done when it runs without any Windows DirectX call.
+3. **Android build on the PC**: compile the lifted C for ARM64 with the Android NDK, add the
+   GLES/Vulkan renderer, SDL2 audio and gamepad, package an APK from the user's own copy and
+   sideload it. Bottom screen: the tracker reads game state in-process and draws on display 4.
+4. **On-device launcher** (optional, like FF8): pick the GOG folder or sign in to GOG, lift and
+   compile on the Thor with a bundled clang.
+
+The Steam release (app 4249120) is wrapped in Enigma Protector; this project will not remove
+it, so it only supports the DRM-free GOG files.
+
+## Risks
+
+- 32-bit pointers: the lifted game assumes 4-byte pointers and its data at fixed addresses;
+  pcrecomp's lifters keep guest memory as a flat 32-bit space, so this is handled by design,
+  but every host call has to translate pointers.
+- Direct3D 6 on GLES/Vulkan is new work (pcrecomp's `gpu3d` targets D3D11).
+- Jump tables and table-only functions may need seeding (`--seed-functions`, run logs).
+- Timing: the PC port's frame pacing and the movies' A/V sync.
+
+## Downloads needed (each asked for first)
+
+- Stage 1: pcrecomp (~5.7 MB), Python packages capstone + pefile, a 32-bit C compiler
+  (the llvm-mingw toolchain already here builds i686 Windows code).
+- Stage 2: SDL2 (and SDL2_ttf if win32hle needs it), pl_mpeg.
+- Stage 3: Android NDK (about 1 GB) and SDL2 for Android.

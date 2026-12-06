@@ -1,0 +1,70 @@
+#!/bin/sh
+# Build the native libraries for the APK (arm64-v8a) into build/jniLibs:
+#   libSDL2.so  SDL2 from source (CMake + Ninja from the Android SDK)
+#   libmain.so  the lifted game (gen/c, from tools/lift.py) + pcrecomp's win32hle + runtime/host
+# Then package with Gradle in android/. Game-derived output: never commit or share it.
+#
+# Env (defaults are this PC's): ANDROID_HOME, NDK, SDL2_SRC, PCRECOMP, PLMPEG, JOBS, OPT
+set -eu
+HERE=$(cd "$(dirname "$0")/.." && (pwd -W 2>/dev/null || pwd))
+ANDROID_HOME=${ANDROID_HOME:-C:/Users/you/dev-tools/android-sdk}
+NDK=${NDK:-$(ls -d "$ANDROID_HOME"/ndk/* | tail -1)}
+SDL2_SRC=${SDL2_SRC:-C:/Users/you/dev-tools/SDL2/SDL2-2.32.10}
+PCRECOMP=${PCRECOMP:-C:/Users/you/dev-tools/pcrecomp}
+PLMPEG=${PLMPEG:-C:/Users/you/dev-tools/pl_mpeg}
+CMAKE_BIN=$(ls -d "$ANDROID_HOME"/cmake/*/bin | tail -1)
+JOBS=${JOBS:-$(nproc)}
+OPT=${OPT:--O2}
+API=30
+TC="$NDK/toolchains/llvm/prebuilt/windows-x86_64"
+CC="$TC/bin/clang.exe --target=aarch64-linux-android$API"
+B="$HERE/build/android"
+OUT="$HERE/build/jniLibs/arm64-v8a"
+mkdir -p "$B/obj" "$OUT"
+
+# --- pcrecomp fixes RE3 needs (patches/): apply each once, stop if one no longer fits ---
+for p in "$HERE"/patches/pcrecomp-*.patch; do
+  if git -C "$PCRECOMP" apply --check -R "$p" 2>/dev/null; then continue; fi
+  git -C "$PCRECOMP" apply "$p" || { echo "patch does not apply to $PCRECOMP: $p" >&2; exit 1; }
+  echo "applied $(basename "$p")"
+done
+
+# --- SDL2 ---
+if [ ! -f "$B/sdl2/libSDL2.so" ]; then
+  "$CMAKE_BIN/cmake.exe" -S "$SDL2_SRC" -B "$B/sdl2" -G Ninja \
+    -DCMAKE_MAKE_PROGRAM="$CMAKE_BIN/ninja.exe" \
+    -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-$API -DCMAKE_BUILD_TYPE=Release \
+    -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST=OFF
+  "$CMAKE_BIN/cmake.exe" --build "$B/sdl2" -j "$JOBS"
+fi
+cp "$B/sdl2/libSDL2.so" "$OUT/"
+# --- libmain.so ---
+HLE="$PCRECOMP/runtime/win32hle"
+R32="$PCRECOMP/runtime/recomp32"
+COMMON="-fPIC -fno-strict-aliasing -fwrapv -w -I$B/sdl2/include -I$B/sdl2/include-config-release/SDL2 -I$B/sdl2/include/SDL2 -I$HERE/runtime/compat -I$R32 -I$HLE -I$HERE/gen/c -I$PLMPEG -DHLE_NO_METAL"
+# The newest runtime header: an object older than it is rebuilt too (a struct that changed
+# shape in one file but not in the others draws nothing, or worse).
+NEWEST_H=$(ls -t "$HLE"/*.h "$R32"/*.h "$HERE"/runtime/host/*.h 2>/dev/null | head -1)
+compile() {  # src obj extra-flags [rt: also rebuilt after a runtime header changed]
+  [ "$2" -nt "$1" ] && { [ "${4:-}" != rt ] || [ -z "$NEWEST_H" ] || [ "$2" -nt "$NEWEST_H" ]; } && return 0
+  $CC $COMMON $3 -c "$1" -o "$2" || { echo "FAILED $1" >&2; return 1; }
+}
+export -f compile 2>/dev/null || true
+OBJS=""
+pids=""
+for f in "$HERE"/gen/c/*.c; do
+  o="$B/obj/gen_$(basename "$f" .c).o"; OBJS="$OBJS $o"
+  compile "$f" "$o" "$OPT -include recomp_funcs.h" &
+  pids="$pids $!"
+done
+for f in $(ls "$HLE"/*.c | grep -v _selftest.c) "$HERE"/runtime/host/*.c; do
+  o="$B/obj/rt_$(basename "$f" .c).o"; OBJS="$OBJS $o"
+  compile "$f" "$o" "-O2 -D_GNU_SOURCE" rt &
+  pids="$pids $!"
+done
+fail=0
+for p in $pids; do wait "$p" || fail=1; done
+[ $fail = 0 ] || { echo "compile failed" >&2; exit 1; }
+$CC -shared -o "$OUT/libmain.so" $OBJS -L"$OUT" -lSDL2 -llog -landroid -lm -Wl,--no-undefined
+ls -la "$OUT"

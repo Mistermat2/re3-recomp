@@ -1,0 +1,11 @@
+# Anything produced from the user's game files: never committed or shared.
+gen/
+out/
+# Build output
+build/
+*.o
+*.obj
+__pycache__/
+.venv/
+local.properties
+.gradle/

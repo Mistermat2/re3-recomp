@@ -1,0 +1,27 @@
+diff --git a/tools/lift/lift32.py b/tools/lift/lift32.py
+index 91b8842..f7f7bff 100644
+--- a/tools/lift/lift32.py
++++ b/tools/lift/lift32.py
+@@ -2655,6 +2655,22 @@ class Lifter:
+                                 and last.mnemonic not in ('jmp',))
+             prev_end = (last.address + last.size) if last else None
+             block_lines = self.lift_basic_block(block)
++            # A jump back to a block at or before this one is a loop: give
++            # other guest threads a turn now and then (RECOMP_BACKEDGE), as
++            # generate.py does. Without it a spin-wait on another thread's
++            # flag (RE3's task kill at 0x41362B) holds the machine lock forever.
++            if last and (last.mnemonic.startswith('j') or last.mnemonic.startswith('loop')):
++                op = last.op_str.strip()
++                try:
++                    tgt = int(op, 16) if op.startswith('0x') else None
++                except ValueError:
++                    tgt = None
++                if tgt is not None and tgt <= last.address and tgt in self._labels:
++                    tag = f"/* 0x{last.address:08X}:"
++                    for k in range(len(block_lines) - 1, -1, -1):
++                        if tag in block_lines[k]:
++                            block_lines.insert(k, '    RECOMP_BACKEDGE();')
++                            break
+             lines.extend(block_lines)
+             lines.append("")
+ 

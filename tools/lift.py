@@ -1,0 +1,53 @@
+"""Lift the user's own GOG ResidentEvil3.exe to C with pcrecomp.
+
+Usage: python tools/lift.py [game_dir] [pcrecomp_dir]
+  game_dir     default: C:/Program Files/GOG Galaxy/Games/Resident Evil 3
+  pcrecomp_dir default: C:/Users/<you>/dev-tools/pcrecomp
+
+Writes gen/pe.json, gen/functions.json, gen/import_stubs.c and gen/c/*.c (git-ignored: the
+output is derived from the game and is never committed or shared). Run it with the project's
+venv (capstone + pefile installed): .venv/Scripts/python.exe tools/lift.py
+"""
+import hashlib
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+GAME = sys.argv[1] if len(sys.argv) > 1 else r'C:/Program Files/GOG Galaxy/Games/Resident Evil 3'
+PCRECOMP = sys.argv[2] if len(sys.argv) > 2 else os.path.expanduser('~/dev-tools/pcrecomp')
+# The GOG build this project was checked against (docs/feasibility.md).
+GOG_SIZE_OF_IMAGE = 0x667000
+
+
+def main():
+    exe = os.path.join(GAME, 'ResidentEvil3.exe')
+    data = open(exe, 'rb').read()
+    pe = int.from_bytes(data[0x3C:0x40], 'little')
+    size_of_image = int.from_bytes(data[pe + 0x50:pe + 0x54], 'little')
+    print(f'{exe}\n  sha1 {hashlib.sha1(data).hexdigest()}  SizeOfImage {size_of_image:#x}')
+    if size_of_image != GOG_SIZE_OF_IMAGE:
+        sys.exit('Not the GOG build this project supports (the Steam build is DRM-wrapped).')
+    # The pcrecomp fixes in patches/ (the lifter's loop yield among them), each applied once,
+    # as tools/build_android.sh does.
+    pdir = os.path.join(HERE, 'patches')
+    for p in sorted(f for f in os.listdir(pdir) if f.startswith('pcrecomp-') and f.endswith('.patch')):
+        path = os.path.join(pdir, p)
+        if subprocess.run(['git', '-C', PCRECOMP, 'apply', '--check', '-R', path],
+                          capture_output=True).returncode == 0:
+            continue
+        if subprocess.run(['git', '-C', PCRECOMP, 'apply', path]).returncode != 0:
+            sys.exit(f'patch does not apply to {PCRECOMP}: {path}')
+        print(f'applied {p}')
+    gen = os.path.join(HERE, 'gen')
+    os.makedirs(gen, exist_ok=True)
+    subprocess.run([sys.executable, '-m', 'tools', exe, '--all',
+                    '--output', os.path.join(gen, 'c'),
+                    '--pe-json', os.path.join(gen, 'pe.json'),
+                    '--functions-json', os.path.join(gen, 'functions.json'),
+                    '--stubs', os.path.join(gen, 'import_stubs.c')],
+                   cwd=PCRECOMP, check=True)
+
+
+if __name__ == '__main__':
+    main()
