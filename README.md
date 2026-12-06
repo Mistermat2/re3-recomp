@@ -42,6 +42,11 @@ The code here is under the MIT license (LICENSE); it builds on
   - it works while Jill is free to move (not while aiming, or with the game's own menu or
     map open) and follows the game's own rules: the slot flashes green when it's done, or
     says why not ("Full", "Not now", ...)
+- The Mercenaries (Operation Mad Jackal, `RE3_MERCE.exe`) too, with the same tracker.
+- A start screen: Resident Evil 3 or The Mercenaries, and the picture size: 640x480 (the
+  default: about a third of the work of 1024x768, so the Thor runs cooler and holds 30 fps in
+  busy scenes) or 1024x768 (sharper models and text). It is the game's own setting in
+  `bio3.ini`, written before each start.
 - Setup on the device from your own GOG folder: no PC tools needed.
 - Soft reset: hold Select + Start for 2 s.
 
@@ -74,15 +79,24 @@ Status and plan: [docs/feasibility.md](docs/feasibility.md).
 
 Copy your GOG Resident Evil 3 folder (the one with ResidentEvil3.exe and Rofs1-15.dat) to the
 device, for example to `Download/RE3`, then open the app and choose that folder. The app checks
-the exe is the GOG build this APK was made from, copies the game into its own folder and builds
-the tracker's maps. The copy in Download can be deleted afterwards. The Steam release is not
+the exe is the GOG build this APK was made from, copies the game (and RE3_MERCE.exe, for The
+Mercenaries) into its own folder and builds the tracker's maps. An app set up before The
+Mercenaries was added gets it with "Set up again" on the start screen. The copy in Download can be deleted afterwards. The Steam release is not
 supported: its exe is DRM-wrapped.
 
 ## Building the APK
 
-There is no ready-made APK to download: the app is the game's own code, recompiled, so each
-person builds it from their own GOG copy. Everything below runs on a Windows PC in Git Bash
-(Git for Windows); the outputs (`gen/`, `out/`, `build/`, the APK) stay on your PC.
+There are two ways to build it. Everything below runs on a Windows PC in Git Bash (Git for
+Windows).
+
+- **With the game in it** (steps 1-4): the APK holds the game's code, recompiled from your
+  exe, so it is for your own devices only. The outputs (`gen/`, `out/`, `build/`, the APK)
+  stay on your PC.
+- **Without the game** (`sh tools/build_ondevice.sh`, after step 1): `build/re3-ondevice.apk`,
+  "RE3 (builds on device)", holds the runtime, the tracker and a toolchain (pcrecomp's lifter
+  on Python, clang and lld for Android) but none of the game. At setup it recompiles the
+  user's own ResidentEvil3.exe and RE3_MERCE.exe on the device: about 2.5 minutes each on the
+  Thor, once. It downloads the pinned Termux packages it needs (about 75 MB) the first time.
 
 1. Tools, in a `dev-tools` folder in your home folder (or set `DEV_TOOLS`; each can also be
    set on its own, see the top of `tools/build_android.sh`):
@@ -95,10 +109,12 @@ person builds it from their own GOG copy. Everything below runs on a Windows PC 
    - a JDK 17 and Gradle 9
    - Python 3; in this folder: `python -m venv .venv` then
      `.venv/Scripts/pip install capstone pefile`
-2. Recompile your exe (about a minute):
+2. Recompile your exe (about a minute), and The Mercenaries' with `--merce`:
    `.venv/Scripts/python.exe tools/lift.py "C:/Program Files/GOG Galaxy/Games/Resident Evil 3"`
+   `.venv/Scripts/python.exe tools/lift.py --merce "C:/Program Files/GOG Galaxy/Games/Resident Evil 3"`
 3. Build the native libraries: `sh tools/build_android.sh` (set `GAME_DIR` if your game is
-   somewhere else; the launcher icon comes from it)
+   somewhere else; the launcher icon comes from it). It makes `libmerce.so` too when
+   `gen/merce` is there.
 4. Package: in `android/`, with `JAVA_HOME` and `ANDROID_HOME` set, `gradle assembleDebug`.
    The APK is `android/app/build/outputs/apk/debug/app-debug.apk`; install it with
    `adb install -r`, then set the game up as above.
@@ -115,6 +131,9 @@ Don't share the APK or anything in `gen/`, `out/` or `build/`: they contain the 
 - Room 200 (and 700): no position dot, and a huge stray block drawn as the room; the dot's
   position is now fitted from the room's doors and the block left out.
 - Door markers no longer spill out of the map onto the health panel.
+- The renderer draws in software: it now takes a faster path for every pixel and only uses
+  the phone's faster cores (the Thor's three small ones draw 7-10 times slower and held frames
+  up), about 20% less CPU at 1024x768 with the same picture (`patches/pcrecomp-0002`).
 
 The tracker's map is made again on the device after an update when its format changed.
 
@@ -123,8 +142,10 @@ The tracker's map is made again on the device after an update when its format ch
 - Not yet played through to the end: fire and explosion scenes, the item box, some later
   movies (ins01-09, endings) and a long session with many saves need more testing.
 - Items page: the "Mines out" message and the guard during cutscenes are untested.
+- The Mercenaries: one run played (title, a stage, the result screen); the tracker's Items
+  page actions in it are untested.
 - Only the GOG release, and only arm64 Android 11 or newer; laid out for the AYN Thor's two
   screens.
 
-If something breaks, `Android/data/com.re3thor.game/files/re3.log` on the device says what
-the game was doing; lines starting `ICALL: unresolved VA` mean code that still needs seeding.
+If something breaks, `Android/data/com.re3thor.game/files/re3.log` (`merce.log` for The
+Mercenaries) on the device says what the game was doing; lines starting `ICALL: unresolved VA` mean code that still needs seeding.

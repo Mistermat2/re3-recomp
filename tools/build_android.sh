@@ -2,12 +2,14 @@
 # Build the native libraries for the APK (arm64-v8a) into build/jniLibs:
 #   libSDL2.so  SDL2 from source (CMake + Ninja from the Android SDK)
 #   libmain.so  the lifted game (gen/c, from tools/lift.py) + pcrecomp's win32hle + runtime/host
+#   libmerce.so The Mercenaries the same way (gen/merce/c, from tools/lift.py --merce), if lifted
 # Then package with Gradle in android/. Game-derived output: never commit or share it.
 #
 # Also the launcher icon, from the game's own icon in the GOG install, into build/gameres.
 #
 # Env: DEV_TOOLS (default: dev-tools in your home folder), and to override single tools
 # ANDROID_HOME, NDK, SDL2_SRC, PCRECOMP, PLMPEG; also JOBS, OPT, GAME_DIR
+# RUNTIME_ONLY=1: only SDL2 and the runtime objects (no game code), for tools/build_ondevice.sh
 set -eu
 HERE=$(cd "$(dirname "$0")/.." && (pwd -W 2>/dev/null || pwd))
 DEV_TOOLS=${DEV_TOOLS:-$(cd ~ && (pwd -W 2>/dev/null || pwd))/dev-tools}
@@ -57,7 +59,7 @@ compile() {  # src obj extra-flags [rt: also rebuilt after a runtime header chan
 export -f compile 2>/dev/null || true
 OBJS=""
 pids=""
-for f in "$HERE"/gen/c/*.c; do
+[ "${RUNTIME_ONLY:-0}" = 1 ] || for f in "$HERE"/gen/c/*.c; do
   o="$B/obj/gen_$(basename "$f" .c).o"; OBJS="$OBJS $o"
   compile "$f" "$o" "$OPT -include recomp_funcs.h" &
   pids="$pids $!"
@@ -70,7 +72,29 @@ done
 fail=0
 for p in $pids; do wait "$p" || fail=1; done
 [ $fail = 0 ] || { echo "compile failed" >&2; exit 1; }
+[ "${RUNTIME_ONLY:-0}" = 1 ] && { echo "runtime objects in $B/obj"; exit 0; }
 $CC -shared -o "$OUT/libmain.so" $OBJS -L"$OUT" -lSDL2 -llog -landroid -lm -Wl,--no-undefined
+
+# --- libmerce.so: The Mercenaries (RE3_MERCE.exe, from tools/lift.py --merce), when lifted ---
+# Its own lifted code with the same runtime objects; the app loads one or the other.
+rm -f "$OUT/libmerce.so"
+if [ -f "$HERE/gen/merce/c/recomp_funcs.h" ]; then
+  RT_OBJS=""
+  for o in $OBJS; do case "$o" in */rt_*) RT_OBJS="$RT_OBJS $o";; esac; done
+  MOBJS=""
+  pids=""
+  for f in "$HERE"/gen/merce/c/*.c; do
+    o="$B/obj/merce_$(basename "$f" .c).o"; MOBJS="$MOBJS $o"
+    if [ ! "$o" -nt "$f" ]; then
+      ( $CC $(echo "$COMMON" | sed "s#-I$HERE/gen/c#-I$HERE/gen/merce/c#") $OPT -include recomp_funcs.h -c "$f" -o "$o"         || { echo "FAILED $f" >&2; exit 1; } ) &
+      pids="$pids $!"
+    fi
+  done
+  fail=0
+  for p in $pids; do wait "$p" || fail=1; done
+  [ $fail = 0 ] || { echo "compile failed" >&2; exit 1; }
+  $CC -shared -o "$OUT/libmerce.so" $MOBJS $RT_OBJS -L"$OUT" -lSDL2 -llog -landroid -lm -Wl,--no-undefined
+fi
 ls -la "$OUT"
 
 # --- launcher icon: the game's own (goggame-*.ico), when the install has it ---

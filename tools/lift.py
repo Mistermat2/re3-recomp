@@ -1,6 +1,7 @@
-"""Lift the user's own GOG ResidentEvil3.exe to C with pcrecomp.
+"""Lift the user's own GOG ResidentEvil3.exe (or RE3_MERCE.exe, The Mercenaries) to C with pcrecomp.
 
-Usage: python tools/lift.py [game_dir] [pcrecomp_dir]
+Usage: python tools/lift.py [--merce] [game_dir] [pcrecomp_dir]
+  --merce      RE3_MERCE.exe into gen/merce/ instead of ResidentEvil3.exe into gen/
   game_dir     default: C:/Program Files/GOG Galaxy/Games/Resident Evil 3
   pcrecomp_dir default: C:/Users/<you>/dev-tools/pcrecomp
 
@@ -14,8 +15,10 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-GAME = sys.argv[1] if len(sys.argv) > 1 else r'C:/Program Files/GOG Galaxy/Games/Resident Evil 3'
-PCRECOMP = sys.argv[2] if len(sys.argv) > 2 else os.path.expanduser('~/dev-tools/pcrecomp')
+MERCE = '--merce' in sys.argv[1:]
+ARGS = [a for a in sys.argv[1:] if a != '--merce']
+GAME = ARGS[0] if len(ARGS) > 0 else r'C:/Program Files/GOG Galaxy/Games/Resident Evil 3'
+PCRECOMP = ARGS[1] if len(ARGS) > 1 else os.path.expanduser('~/dev-tools/pcrecomp')
 # The GOG build this project was checked against (docs/feasibility.md).
 GOG_SIZE_OF_IMAGE = 0x667000
 # Functions reached only through pointer tables in the game's data, which pcrecomp's scan
@@ -27,10 +30,15 @@ SEEDS = [
     0x498CF0,  # an enemy-work handler of the same shape
     0x43DD90,  # sets four pointers at 0xA5C884, then jumps to 0x42AFD0
 ]
+# The same for RE3_MERCE.exe (its own build of the game: the code is laid out differently).
+MERCE_SEEDS = [
+    0x43DDE0,  # ResidentEvil3.exe's 0x43DD90 (the others above its scan finds by itself)
+]
 
 
 def main():
-    exe = os.path.join(GAME, 'ResidentEvil3.exe')
+    exe = os.path.join(GAME, 'RE3_MERCE.exe' if MERCE else 'ResidentEvil3.exe')
+    seeds = MERCE_SEEDS if MERCE else SEEDS
     data = open(exe, 'rb').read()
     pe = int.from_bytes(data[0x3C:0x40], 'little')
     size_of_image = int.from_bytes(data[pe + 0x50:pe + 0x54], 'little')
@@ -48,7 +56,7 @@ def main():
         if subprocess.run(['git', '-C', PCRECOMP, 'apply', path]).returncode != 0:
             sys.exit(f'patch does not apply to {PCRECOMP}: {path}')
         print(f'applied {p}')
-    gen = os.path.join(HERE, 'gen')
+    gen = os.path.join(HERE, 'gen', 'merce') if MERCE else os.path.join(HERE, 'gen')
     os.makedirs(gen, exist_ok=True)
     # The app's setup screen only accepts this exact exe (the build's libmain.so is made from it).
     with open(os.path.join(gen, 'exe.sha256'), 'w') as f:
@@ -58,7 +66,7 @@ def main():
                     '--pe-json', os.path.join(gen, 'pe.json'),
                     '--functions-json', os.path.join(gen, 'functions.json'),
                     '--stubs', os.path.join(gen, 'import_stubs.c')]
-                   + [a for va in SEEDS for a in ('--seed', f'{va:x}')],
+                   + [a for va in seeds for a in ('--seed', f'{va:x}')],
                    cwd=PCRECOMP, check=True)
 
 

@@ -19,6 +19,7 @@ public class RestartActivity extends Activity {
         super.onCreate(saved);
         int pid = getIntent().getIntExtra(EXTRA_PID, -1);
         int tries = getIntent().getIntExtra(GameActivity.EXTRA_TRIES, 0);
+        String exe = getIntent().getStringExtra(GameActivity.EXTRA_EXE);
         new Thread(() -> {
             for (int i = 0; i < 50 && pid > 0 && new File("/proc/" + pid).exists(); i++) {
                 try { Thread.sleep(100); } catch (InterruptedException e) { break; }
@@ -26,6 +27,7 @@ public class RestartActivity extends Activity {
             runOnUiThread(() -> {
                 startActivity(new Intent(this, GameActivity.class)
                         .putExtra(GameActivity.EXTRA_TRIES, tries)
+                        .putExtra(GameActivity.EXTRA_EXE, exe)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
                 finish();
                 overridePendingTransition(0, 0);

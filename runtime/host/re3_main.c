@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <SDL2/SDL.h>
 #include "win32hle.h"
@@ -23,22 +24,24 @@
 extern const win32hle_shim re3_shims[], re3_diag_shims[], re3_early_shims[];   /* re3_shims.c */
 void re3_pad_init(void);                                                       /* re3_pad.c */
 void re3_movie_init(void);                                                     /* re3_movie.c */
-extern volatile int g_re3_booted;                                              /* re3_hud.c */
+extern volatile int g_re3_booted, g_re3_merce;                                 /* re3_hud.c */
 
 static char g_dir[1024];
+static char g_exe[64] = "ResidentEvil3.exe";   /* or RE3_MERCE.exe, The Mercenaries: the app's argument */
 static int  g_rc;
 
 static void *game_thread(void *arg) {
     (void)arg;
-    char exe[1100];
-    snprintf(exe, sizeof exe, "%s/ResidentEvil3.exe", g_dir);
+    char exe[1100], cmd[80];
+    snprintf(exe, sizeof exe, "%s/%s", g_dir, g_exe);
+    snprintf(cmd, sizeof cmd, "C:\\%s", g_exe);
     if (getenv("RE3_SLEEPTRACE")) win32hle_register(re3_diag_shims);   /* first registered wins */
     win32hle_register(re3_early_shims);
     recomp_host_init();
     win32hle_register(re3_shims);
     re3_movie_init();                                  /* CLSID_AMMultiMediaStream on pl_mpeg */
     hle_set_drive('c', g_dir);
-    hle_set_command_line("C:\\ResidentEvil3.exe");
+    hle_set_command_line(cmd);
     /* The SDL window the DirectDraw/Direct3D picture is shown in (full screen),
      * made on this thread: the game's message pump presents from here. */
     if (hle_screen_open("Resident Evil 3", 1, 0) != 0) fprintf(stderr, "[re3] no screen\n");
@@ -187,17 +190,20 @@ int main(int argc, char **argv) {
 #ifdef __ANDROID__
     const char *ext = SDL_AndroidGetExternalStoragePath();
     snprintf(g_dir, sizeof g_dir, "%s", ext ? ext : ".");
-    (void)argc; (void)argv;
+    const char *which = argc > 1 ? argv[1] : NULL;         /* the app's argument: the exe */
 #else
     snprintf(g_dir, sizeof g_dir, "%s", argc > 1 ? argv[1] : ".");
+    const char *which = argc > 2 ? argv[2] : NULL;
 #endif
+    if (which && *which && !strchr(which, '/') && !strchr(which, '\\')) snprintf(g_exe, sizeof g_exe, "%s", which);
+    g_re3_merce = strcasecmp(g_exe, "RE3_MERCE.exe") == 0;
     char log[1100];
-    snprintf(log, sizeof log, "%s/re3.log", g_dir);
+    snprintf(log, sizeof log, "%s/%s", g_dir, g_re3_merce ? "merce.log" : "re3.log");
     freopen(log, "w", stderr);
     setvbuf(stderr, NULL, _IOLBF, 0);
     load_env();
     if (chdir(g_dir) != 0) fprintf(stderr, "[re3] cannot enter %s\n", g_dir);
-    fprintf(stderr, "[re3] game folder %s\n", g_dir);
+    fprintf(stderr, "[re3] game folder %s, %s\n", g_dir, g_exe);
     own_saves();
 #ifdef __ANDROID__
     __android_log_print(ANDROID_LOG_INFO, "re3", "game folder %s, log in re3.log", g_dir);

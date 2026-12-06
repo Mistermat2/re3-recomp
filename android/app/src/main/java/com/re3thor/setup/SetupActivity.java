@@ -3,6 +3,8 @@ package com.re3thor.setup;
 import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -15,10 +17,11 @@ import android.provider.DocumentsContract;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
-import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -42,11 +45,13 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * The app's front door. With the game files in place (the app's external files folder) it goes
- * straight to the game, making the tracker's map files first if they're missing. Otherwise it
- * asks for the user's own GOG Resident Evil 3 folder (copied to the device), checks it holds
- * the ResidentEvil3.exe this build was made from, copies the game files over and makes the map
- * files from them (MapExport). Saves already in the app are never replaced.
+ * The app's front door. With the game files in place (the app's external files folder) it shows
+ * the start screen: Resident Evil 3, The Mercenaries (RE3_MERCE.exe, when the folder had it) and
+ * the picture (640x480, the default, or 1024x768: the game's own setting in bio3.ini), making the
+ * tracker's map files first if they're missing. Otherwise it asks for the user's own GOG
+ * Resident Evil 3 folder (copied to the device), checks it holds the ResidentEvil3.exe this build
+ * was made from, copies the game files over and makes the map files from them (MapExport).
+ * Saves already in the app are never replaced.
  *
  * Only the GOG release: the Steam one's exe is wrapped in copy protection (Enigma Protector)
  * that this project doesn't remove.
@@ -60,24 +65,35 @@ public final class SetupActivity extends Activity {
     /** The GOG exe's PE SizeOfImage (as tools/lift.py checks), when the build has no exe hash. */
     private static final int GOG_SIZE_OF_IMAGE = 0x667000;
 
+    /** Start-screen choices (SharedPreferences): the sharper picture, and the game played last. */
+    private static final String PREFS = "start", PREF_SHARP = "sharp", PREF_LAST = "last";
+
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private SharedPreferences prefs;
     private File gameDir;
-    private TextView body, status;
-    private Button choose;
+    private TextView body, status, choose;
     private ProgressBar bar;
+    private Menu menu;
+    private Backdrop backdrop;
+    private TitleArt art;
+    private boolean launching;
     private volatile boolean busy;
 
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         gameDir = getExternalFilesDir(null);
+        prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         boolean force = getIntent().getBooleanExtra(EXTRA_SETUP, false);
         if (!force && gameReady(gameDir)) {
-            if (mapsReady(gameDir)) { startGame(); return; }
+            boolean built = gamesBuilt();
+            if (built && mapsReady(gameDir)) { showMenu(); return; }
             buildUi();
-            body.setText("Making the tracker's map from your game files…");
+            body.setText(built ? "Making the tracker's map from your game files…"
+                    : "Making the game from your game files. This takes a few minutes, once.");
             choose.setVisibility(View.GONE);
-            run(() -> { makeMaps(); return null; });
+            bar.setVisibility(View.VISIBLE);
+            run(() -> { if (!built) buildGames(); makeMaps(); return null; });
             return;
         }
         buildUi();
@@ -85,50 +101,100 @@ public final class SetupActivity extends Activity {
 
     // ---------------------------------------------------------------- screens
 
+    // The look: black, the game's own screens behind (TitleArt, from the user's game files once
+    // they are in the app), blood-red titles, and a menu like the game's: spaced serif capitals,
+    // the choice in white with a red glow, moved with the d-pad and taken with A (or a tap).
+    private static final int RED = 0xFFC0141C, GLOW = 0xFFE0101A, DIM = 0xFF7E7A76, PALE = 0xFFD2CEC8;
+    private static final Typeface SERIF = Typeface.create(Typeface.SERIF, Typeface.BOLD);
+
+    private float dp() { return getResources().getDisplayMetrics().density; }
+
+    /** A full-screen stage: the backdrop with the given content on top, faded in from black. */
+    private FrameLayout stage(Backdrop bg, View content) {
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+        root.addView(bg, new FrameLayout.LayoutParams(-1, -1));
+        root.addView(content, new FrameLayout.LayoutParams(-1, -1));
+        content.setAlpha(0f);
+        content.animate().alpha(1f).setDuration(500).start();
+        setContentView(root);
+        hideBars();
+        return root;
+    }
+
+    /** Reads the game's screens off the UI thread, then hands them over on it. */
+    private void loadArt(java.util.function.Consumer<TitleArt> then) {
+        if (art != null) { then.accept(art); return; }
+        new Thread(() -> {
+            TitleArt a = TitleArt.load(gameDir);
+            ui.post(() -> { if (a != null) { art = a; then.accept(a); } });
+        }, "titleart").start();
+    }
+
     private void buildUi() {
-        float dp = getResources().getDisplayMetrics().density;
+        float dp = dp();
+        menu = new Menu();
+        backdrop = new Backdrop(this, 0.55f, false);
+        if (gameReady(gameDir)) loadArt(a -> backdrop.show(a.backdrop, true));
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER);
-        root.setBackgroundColor(0xFF101114);
         int pad = (int) (48 * dp);
         root.setPadding(pad, pad / 2, pad, pad / 2);
 
-        TextView title = text(26, Color.WHITE);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setText("Resident Evil 3: set up");
+        TextView title = text(34, RED);
+        title.setTypeface(SERIF);
+        title.setLetterSpacing(0.22f);
+        title.setShadowLayer(10 * dp, 0, 0, 0xFF000000);
+        title.setText("RESIDENT EVIL 3");
         root.addView(title);
 
-        body = text(17, 0xFFCFCFD4);
+        TextView sub = text(15, DIM);
+        sub.setTypeface(SERIF);
+        sub.setLetterSpacing(0.6f);
+        sub.setText("SET UP");
+        root.addView(sub);
+
+        View rule = new View(this);
+        rule.setBackgroundColor(0xA0C0141C);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams((int) (240 * dp), Math.max(1, (int) dp));
+        rlp.topMargin = (int) (14 * dp);
+        root.addView(rule, rlp);
+
+        body = text(16, PALE);
+        body.setLineSpacing(0, 1.2f);
+        body.setMaxWidth((int) (720 * dp));
         body.setText("Choose the folder of your GOG copy of Resident Evil 3: the one with "
                 + "ResidentEvil3.exe and Rofs1.dat in it. Copy it from your PC to this device first, "
                 + "for example into Download/RE3.\n\nThe game files are copied into the app "
-                + "(about 360 MB) and the tracker's map is made from them. The Steam release "
+                + "(about 360 MB) and the tracker's map is made from them."
+                + (BuildConfig.ON_DEVICE ? " Then the game is made from your ResidentEvil3.exe on "
+                + "this device: a few minutes, once." : "")
+                + " The Steam release "
                 + "can't be used: its game program is copy-protected.");
-        body.setPadding(0, (int) (16 * dp), 0, (int) (20 * dp));
+        body.setPadding(0, (int) (18 * dp), 0, (int) (22 * dp));
         root.addView(body);
 
-        choose = new Button(this);
-        choose.setText("Choose folder");
-        choose.setAllCaps(false);
-        choose.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-        choose.setOnClickListener(v -> pick());
-        root.addView(choose, new LinearLayout.LayoutParams((int) (260 * dp), LinearLayout.LayoutParams.WRAP_CONTENT));
+        choose = menu.add("CHOOSE FOLDER", this::pick, null, null);
+        root.addView(choose);
 
         bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         bar.setMax(1000);
         bar.setVisibility(View.GONE);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (int) (12 * dp));
-        lp.topMargin = (int) (20 * dp);
+        bar.setProgressTintList(ColorStateList.valueOf(RED));
+        bar.setProgressBackgroundTintList(ColorStateList.valueOf(0xFF2A2626));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams((int) (560 * dp), (int) (6 * dp));
+        lp.topMargin = (int) (22 * dp);
         root.addView(bar, lp);
 
-        status = text(15, 0xFF8A8A90);
+        status = text(14, DIM);
         status.setPadding(0, (int) (10 * dp), 0, 0);
         root.addView(status);
 
-        setContentView(root);
-        hideBars();
-        choose.requestFocus();
+        stage(backdrop, root);
+        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        menu.select(0);
     }
 
     private TextView text(int sp, int color) {
@@ -165,23 +231,30 @@ public final class SetupActivity extends Activity {
         choose.setEnabled(false);
         bar.setVisibility(View.VISIBLE);
         bar.setProgress(0);
-        run(() -> { importFrom(tree); makeMaps(); return null; });
+        menu.refresh();
+        run(() -> {
+            importFrom(tree);
+            ui.post(() -> loadArt(a -> backdrop.show(a.backdrop, true)));
+            if (!gamesBuilt()) buildGames();
+            makeMaps();
+            return null;
+        });
     }
 
-    /** Runs the work off the UI thread; on success starts the game, on failure says why. */
+    /** Runs the work off the UI thread; on success shows the start screen, on failure says why. */
     private void run(Work w) {
         busy = true;
         new Thread(() -> {
             try {
                 w.run();
-                ui.post(this::startGame);
+                ui.post(() -> { busy = false; showMenu(); });
             } catch (Exception e) {
                 Log.w(TAG, "setup failed", e);
                 String msg = e instanceof SetupException ? e.getMessage() : "Something went wrong: " + e;
                 ui.post(() -> {
                     busy = false;
                     if (status != null) { status.setTextColor(0xFFFF6B6B); status.setText(msg); }
-                    if (choose != null) { choose.setVisibility(View.VISIBLE); choose.setEnabled(true); choose.requestFocus(); }
+                    if (choose != null) { choose.setVisibility(View.VISIBLE); choose.setEnabled(true); menu.select(0); }
                     if (bar != null) bar.setVisibility(View.GONE);
                 });
             }
@@ -194,17 +267,236 @@ public final class SetupActivity extends Activity {
         SetupException(String m) { super(m); }
     }
 
-    private void say(String s) { ui.post(() -> { status.setTextColor(0xFF8A8A90); status.setText(s); }); }
+    private void say(String s) { ui.post(() -> { status.setTextColor(DIM); status.setText(s); }); }
 
     private void progress(long done, long total) {
         int p = total > 0 ? (int) (done * 1000 / total) : 0;
         ui.post(() -> bar.setProgress(p));
     }
 
-    private void startGame() {
-        startActivity(new Intent(this, GameActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-        finish();
-        overridePendingTransition(0, 0);
+    // ---------------------------------------------------------------- start screen
+
+    private void showMenu() {
+        float dp = dp();
+        menu = new Menu();
+        boolean merceOk = mercePlayable();
+        backdrop = new Backdrop(this, 0f, true);
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
+        col.setPadding(0, 0, 0, (int) (14 * dp));
+
+        TextView re3 = menu.add("RESIDENT EVIL 3", () -> launch(GameActivity.EXE_RE3), null,
+                () -> "Start the game.");
+        TextView merce = !merceOk ? null : menu.add("THE MERCENARIES", () -> launch(GameActivity.EXE_MERCE), null,
+                () -> "Operation Mad Jackal: get to the end before the clock runs out.");
+        Runnable flip = () -> {
+            prefs.edit().putBoolean(PREF_SHARP, !prefs.getBoolean(PREF_SHARP, false)).apply();
+            menu.refresh();
+        };
+        TextView picture = menu.add("", flip, flip, () -> prefs.getBoolean(PREF_SHARP, false)
+                ? "Sharper models and text; the device works about three times as hard and runs warmer."
+                : "About a third of the work of 1024×768: cooler, and steady in busy scenes.");
+        menu.label(picture, () -> "PICTURE   " + (prefs.getBoolean(PREF_SHARP, false) ? "1024 × 768" : "640 × 480"));
+        TextView again = menu.add("SET UP AGAIN", () -> {
+            startActivity(new Intent(this, SetupActivity.class).putExtra(EXTRA_SETUP, true));
+            finish();
+        }, null, () -> "Choose the game folder again (and copy RE3_MERCE.exe, if it is new).");
+
+        col.addView(re3);
+        if (merce != null) col.addView(merce);
+        LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(-2, -2);
+        gap.topMargin = (int) (8 * dp);
+        col.addView(picture, gap);
+        col.addView(again);
+
+        TextView help = text(13, PALE);
+        help.setPadding(0, (int) (10 * dp), 0, (int) (4 * dp));
+        help.setMinLines(1);
+        col.addView(help);
+        menu.help = help;
+
+        TextView keys = text(11, DIM);
+        keys.setLetterSpacing(0.15f);
+        keys.setText("▲ ▼  MOVE      Ⓐ  SELECT");
+        col.addView(keys);
+
+        menu.onSelect = i -> {
+            if (art == null) return;
+            View v = menu.items.get(i);
+            if (v == merce) backdrop.show(art.merce, true);
+            else if (v == re3) backdrop.show(art.re3, true);
+        };
+        boolean last = merce != null && GameActivity.EXE_MERCE.equals(prefs.getString(PREF_LAST, ""));
+        loadArt(a -> backdrop.show(last && a.merce != null ? a.merce : a.re3, true));
+        stage(backdrop, col);
+        menu.select(last ? 1 : 0);
+    }
+
+    // ---------------------------------------------------------------- the menu
+
+    /**
+     * A menu like the game's: the choice glows, the d-pad (or stick) moves it, A, Start or Enter
+     * takes it, left and right change a setting, and a tap does both. Android's own focus isn't
+     * used: in touch mode it would need two taps.
+     */
+    private final class Menu {
+        final List<TextView> items = new ArrayList<>();
+        private final List<Runnable> takes = new ArrayList<>(), sides = new ArrayList<>();
+        private final List<java.util.function.Supplier<String>> helps = new ArrayList<>(), labels = new ArrayList<>();
+        TextView help;
+        java.util.function.IntConsumer onSelect;
+        private int sel = -1;
+        private android.animation.ObjectAnimator pulse;
+
+        TextView add(String label, Runnable take, Runnable side, java.util.function.Supplier<String> helpText) {
+            float dp = dp();
+            TextView t = text(20, DIM);
+            t.setTypeface(SERIF);
+            t.setLetterSpacing(0.2f);
+            t.setText(label);
+            t.setPadding((int) (24 * dp), (int) (3 * dp), (int) (24 * dp), (int) (3 * dp));
+            int i = items.size();
+            t.setOnClickListener(v -> { if (usable(i)) { select(i); take.run(); } });
+            items.add(t);
+            takes.add(take);
+            sides.add(side);
+            helps.add(helpText);
+            labels.add(null);
+            return t;
+        }
+
+        /** The item's text comes from this (a setting's current value). */
+        void label(TextView t, java.util.function.Supplier<String> text) {
+            labels.set(items.indexOf(t), text);
+            t.setText(text.get());
+        }
+
+        private boolean usable(int i) {
+            TextView t = items.get(i);
+            return !launching && t.isEnabled() && t.getVisibility() == View.VISIBLE;
+        }
+
+        void select(int i) {
+            if (i < 0 || i >= items.size()) return;
+            sel = i;
+            refresh();
+            if (onSelect != null) onSelect.accept(i);
+        }
+
+        void refresh() {
+            float dp = dp();
+            for (int i = 0; i < items.size(); i++) {
+                TextView t = items.get(i);
+                if (labels.get(i) != null) t.setText(labels.get(i).get());
+                boolean on = i == sel && t.isEnabled();
+                t.setTextColor(on ? Color.WHITE : t.isEnabled() ? DIM : 0xFF4A4644);
+                t.setShadowLayer(on ? 14 * dp : 4 * dp, 0, 0, on ? GLOW : 0xFF000000);
+                t.setAlpha(1f);
+            }
+            if (pulse != null) pulse.cancel();
+            if (sel >= 0 && items.get(sel).isEnabled()) {
+                pulse = android.animation.ObjectAnimator.ofFloat(items.get(sel), View.ALPHA, 1f, 0.72f);
+                pulse.setDuration(900);
+                pulse.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+                pulse.setRepeatMode(android.animation.ValueAnimator.REVERSE);
+                pulse.start();
+            }
+            if (help != null) help.setText(sel >= 0 && helps.get(sel) != null ? helps.get(sel).get() : "");
+        }
+
+        private void move(int d) {
+            for (int i = sel + d; i >= 0 && i < items.size(); i += d)
+                if (usable(i)) { select(i); return; }
+        }
+
+        boolean key(KeyEvent e) {
+            boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+            switch (e.getKeyCode()) {
+                case KeyEvent.KEYCODE_DPAD_UP: if (down) move(-1); return true;
+                case KeyEvent.KEYCODE_DPAD_DOWN: if (down) move(1); return true;
+                case KeyEvent.KEYCODE_DPAD_LEFT:
+                case KeyEvent.KEYCODE_DPAD_RIGHT:
+                    if (down && e.getRepeatCount() == 0 && sel >= 0 && usable(sel) && sides.get(sel) != null) sides.get(sel).run();
+                    return true;
+                case KeyEvent.KEYCODE_BUTTON_A:
+                case KeyEvent.KEYCODE_BUTTON_START:
+                case KeyEvent.KEYCODE_ENTER:
+                case KeyEvent.KEYCODE_DPAD_CENTER:
+                    if (!down && sel >= 0 && usable(sel)) takes.get(sel).run();
+                    return true;
+                default:
+                    return false;
+            }
+        }
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent e) {
+        if (menu != null && menu.key(e)) return true;
+        return super.dispatchKeyEvent(e);
+    }
+
+    private void launch(String exe) {
+        if (launching) return;
+        launching = true;
+        try {
+            applyPicture(new File(gameDir, "bio3.ini"), prefs.getBoolean(PREF_SHARP, false));
+        } catch (IOException e) {
+            Log.w(TAG, "bio3.ini: picture size not set", e);
+        }
+        prefs.edit().putString(PREF_LAST, exe).apply();
+        // Fade to black, as the game does between screens, then start it.
+        View root = findViewById(android.R.id.content);
+        root.animate().alpha(0f).setDuration(350).withEndAction(() -> {
+            startActivity(new Intent(this, GameActivity.class)
+                    .putExtra(GameActivity.EXTRA_EXE, exe)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            finish();
+            overridePendingTransition(0, 0);
+        }).start();
+    }
+
+    /** The game's own picture size: [Fullscreen] Width and Height in bio3.ini, which it reads at start. */
+    static void applyPicture(File ini, boolean sharp) throws IOException {
+        String w = sharp ? "1024" : "640", h = sharp ? "768" : "480";
+        List<String> lines = new ArrayList<>();
+        if (ini.isFile())
+            for (String l : new String(MapExport.readFile(ini), StandardCharsets.ISO_8859_1).split("\r?\n", -1)) lines.add(l);
+        while (!lines.isEmpty() && lines.get(lines.size() - 1).isEmpty()) lines.remove(lines.size() - 1);
+        int sec = -1, end = lines.size();
+        for (int i = 0; i < lines.size(); i++) {
+            String t = lines.get(i).trim();
+            if (t.startsWith("[")) {
+                if (sec >= 0) { end = i; break; }
+                if (t.equalsIgnoreCase("[Fullscreen]")) sec = i;
+            }
+        }
+        if (sec < 0) {
+            lines.add("");
+            lines.add("[Fullscreen]");
+            sec = lines.size() - 1;
+            end = lines.size();
+        }
+        boolean gotW = false, gotH = false;
+        for (int i = sec + 1; i < end; i++) {
+            String k = lines.get(i).split("=", 2)[0].trim();
+            if (k.equalsIgnoreCase("Width")) { lines.set(i, "Width=" + w); gotW = true; }
+            else if (k.equalsIgnoreCase("Height")) { lines.set(i, "Height=" + h); gotH = true; }
+        }
+        if (!gotH) lines.add(end, "Height=" + h);
+        if (!gotW) lines.add(end, "Width=" + w);
+        try (OutputStream o = new FileOutputStream(ini)) {
+            o.write((String.join("\r\n", lines) + "\r\n").getBytes(StandardCharsets.ISO_8859_1));
+        }
+    }
+
+    /** RE3_MERCE.exe was copied, and its library is in the APK or made on this device. */
+    private boolean mercePlayable() {
+        if (!new File(gameDir, GameActivity.EXE_MERCE).isFile()) return false;
+        if (BuildConfig.ON_DEVICE) return OnDeviceBuild.ready(this, OnDeviceBuild.Game.MERCE);
+        return new File(getApplicationInfo().nativeLibraryDir, "libmerce.so").isFile();
     }
 
     // ---------------------------------------------------------------- checks
@@ -275,10 +567,17 @@ public final class SetupActivity extends Activity {
             throw new SetupException("No ResidentEvil3.exe in that folder. Choose the folder of your GOG "
                     + "Resident Evil 3 (the one with ResidentEvil3.exe and Rofs1.dat).");
         checkExe(readAll(tree, exe));
+        // The Mercenaries, when the folder has it and it is the exe this build was made from.
+        Doc merce = find(top, GameActivity.EXE_MERCE);
+        if (merce != null && !merceAccepted(readAll(tree, merce))) {
+            Log.i(TAG, "RE3_MERCE.exe isn't the one this build was made from: no Mercenaries");
+            merce = null;
+        }
 
         // what to copy: the exe, Rofs1-15, bio3.ini, zmovie/*, and saves/* when the app has none
         Map<String, Doc> copy = new LinkedHashMap<>();
         copy.put("ResidentEvil3.exe", exe);
+        if (merce != null) copy.put(GameActivity.EXE_MERCE, merce);
         for (int i = 1; i <= ROFS; i++) {
             Doc r = find(top, "Rofs" + i + ".dat");
             if (r == null) throw new SetupException("Rofs" + i + ".dat is missing from that folder: the copy isn't complete.");
@@ -306,7 +605,7 @@ public final class SetupActivity extends Activity {
             File dst = new File(gameDir, e.getKey());
             Doc d = e.getValue();
             say("Copying " + e.getKey() + "…");
-            if (dst.isFile() && d.size >= 0 && dst.length() == d.size && !e.getKey().equals("ResidentEvil3.exe")) {
+            if (dst.isFile() && d.size >= 0 && dst.length() == d.size && !e.getKey().endsWith(".exe")) {
                 done += d.size;                              // already here (an earlier, interrupted setup)
                 progress(done, total);
                 continue;
@@ -343,6 +642,15 @@ public final class SetupActivity extends Activity {
         throw new SetupException("That ResidentEvil3.exe isn't the GOG one this app was built from. "
                 + (sizeOfImage(exe) == GOG_SIZE_OF_IMAGE ? "It may be a different version or patched."
                 : "The Steam release can't be used: its game program is copy-protected."));
+    }
+
+    private static boolean merceAccepted(byte[] exe) throws Exception {
+        String want = BuildConfig.MERCE_EXE_SHA256;
+        if (want.isEmpty()) return BuildConfig.ON_DEVICE && sizeOfImage(exe) == GOG_SIZE_OF_IMAGE;
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        StringBuilder hex = new StringBuilder();
+        for (byte b : md.digest(exe)) hex.append(String.format("%02x", b));
+        return hex.toString().equals(want);
     }
 
     private static int sizeOfImage(byte[] d) {
@@ -387,6 +695,37 @@ public final class SetupActivity extends Activity {
         StringBuilder s = new StringBuilder("[General]\r\nSave=.\\saves\r\nRegist=.\\regist.txt\r\nMovie=.\\zmovie\r\n");
         for (int i = 1; i <= ROFS; i++) s.append("Rofs").append(i).append("=.\\rofs").append(i).append(".dat\r\n");
         try (OutputStream o = new FileOutputStream(f)) { o.write(s.toString().getBytes(StandardCharsets.US_ASCII)); }
+    }
+
+    // ---------------------------------------------------------------- the game (public APK)
+
+    /** Every game this app can play is ready: in the APK, or (the public APK) made on this device. */
+    private boolean gamesBuilt() {
+        if (!BuildConfig.ON_DEVICE) return true;
+        return OnDeviceBuild.ready(this, OnDeviceBuild.Game.RE3)
+                && (!new File(gameDir, GameActivity.EXE_MERCE).isFile() || OnDeviceBuild.ready(this, OnDeviceBuild.Game.MERCE));
+    }
+
+    /** The public APK has no game code: it makes each game's library from its exe now in the app. */
+    private void buildGames() throws Exception {
+        buildGame(OnDeviceBuild.Game.RE3);
+        if (new File(gameDir, GameActivity.EXE_MERCE).isFile()) buildGame(OnDeviceBuild.Game.MERCE);
+    }
+
+    private void buildGame(OnDeviceBuild.Game g) throws Exception {
+        if (OnDeviceBuild.ready(this, g)) return;
+        ui.post(() -> bar.setProgress(0));
+        try {
+            OnDeviceBuild.build(this, g, new File(gameDir, g.exe), new OnDeviceBuild.Progress() {
+                @Override public void step(String text) { say(text); }
+                @Override public void fraction(double f) { progress((long) (f * 1000), 1000); }
+            });
+        } catch (Exception e) {
+            Log.w(TAG, "on-device build failed", e);
+            throw new SetupException("Making " + (g == OnDeviceBuild.Game.RE3 ? "the game" : "The Mercenaries")
+                    + " failed: " + e.getMessage()
+                    + "\nThe details are in Android/data/" + getPackageName() + "/files/" + g.log + ".");
+        }
     }
 
     // ---------------------------------------------------------------- map files

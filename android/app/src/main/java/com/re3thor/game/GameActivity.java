@@ -26,6 +26,9 @@ public class GameActivity extends SDLActivity {
     private static final long FIRST_FRAME_MS = 5000;
     private static final int FIRST_FRAME_TRIES = 2;
     static final String EXTRA_TRIES = "tries";
+    /** Which game: ResidentEvil3.exe (the default) or RE3_MERCE.exe, The Mercenaries. */
+    public static final String EXTRA_EXE = "exe";
+    public static final String EXE_RE3 = "ResidentEvil3.exe", EXE_MERCE = "RE3_MERCE.exe";
 
     private HudPresentation hud;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -68,6 +71,7 @@ public class GameActivity extends SDLActivity {
         startActivity(new Intent(this, RestartActivity.class)
                 .putExtra(RestartActivity.EXTRA_PID, Process.myPid())
                 .putExtra(EXTRA_TRIES, tries)
+                .putExtra(EXTRA_EXE, exe())
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         Process.killProcess(Process.myPid());
     }
@@ -99,9 +103,38 @@ public class GameActivity extends SDLActivity {
         if (started) showHud();
     }
 
+    private String exe() {
+        String e = getIntent().getStringExtra(EXTRA_EXE);
+        return EXE_MERCE.equals(e) ? EXE_MERCE : EXE_RE3;
+    }
+
+    /** libmain.so is Resident Evil 3, libmerce.so The Mercenaries: each its own lifted exe. */
+    public static String library(String exe) { return EXE_MERCE.equals(exe) ? "merce" : "main"; }
+
     @Override
     protected String[] getLibraries() {
-        return new String[] { "SDL2", "main" };
+        return new String[] { "SDL2", library(exe()) };
+    }
+
+    /** The exe the host runs (re3_main.c). */
+    @Override
+    protected String[] getArguments() {
+        return new String[] { exe() };
+    }
+
+    /** The public APK (ON_DEVICE) runs the library the setup screen made on this device. */
+    private String builtGame() { return getFilesDir() + "/game/lib" + library(exe()) + ".so"; }
+
+    @Override
+    public void loadLibraries() {
+        if (!BuildConfig.ON_DEVICE) { super.loadLibraries(); return; }
+        org.libsdl.app.SDL.loadLibrary("SDL2", this);
+        System.load(builtGame());
+    }
+
+    @Override
+    protected String getMainSharedObject() {
+        return BuildConfig.ON_DEVICE ? builtGame() : super.getMainSharedObject();
     }
 
     @Override

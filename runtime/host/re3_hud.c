@@ -40,6 +40,23 @@ static const struct { int group; uint32_t addr; int len; } k_groups[] = {
 };
 
 volatile int g_re3_booted;   /* re3_main.c: set once the exe is mapped */
+volatile int g_re3_merce;    /* re3_main.c: the exe is RE3_MERCE.exe (The Mercenaries) */
+
+/* RE3_MERCE.exe is its own build of the game: its data is laid out as ResidentEvil3.exe's
+ * (the addresses here hold for both), its code is not. The game functions the tracker calls,
+ * at their places in it (matched by their bytes, calls aside). */
+static uint32_t fn(uint32_t va) {
+    if (!g_re3_merce) return va;
+    switch (va) {
+    case 0x452620u: return 0x452690u;
+    case 0x452310u: return 0x452380u;
+    case 0x453820u: return 0x453890u;
+    case 0x453640u: return 0x4536B0u;
+    case 0x454A50u: return 0x454AC0u;
+    }
+    fprintf(stderr, "[hud] no Mercenaries address for %06X\n", va);
+    return 0;
+}
 
 static void rd(uint32_t va, void *out, size_t n) {
     for (size_t i = 0; i < n; i++) ((uint8_t *)out)[i] = MEM8(va + (uint32_t)i);
@@ -229,8 +246,8 @@ static void equip(uint32_t inv, int slot, uint8_t item) {
     MEM8(inv + 0x128) = (uint8_t)slot;
     MEM8(inv + 0x129) = item;
     uint32_t pl = A_PLAYER;
-    hle_call_guest(0x452620u, 1, &pl);
-    hle_call_guest(0x452310u, 1, &pl);
+    hle_call_guest(fn(0x452620u), 1, &pl);
+    hle_call_guest(fn(0x452310u), 1, &pl);
     MEM8(0xA4CFC9u) = 1;
 }
 
@@ -448,10 +465,10 @@ static int combine_now(int src, int dst, int choice) {
     uint32_t A = inv + 4u * ai, B = inv + 4u * bi;
     if (type == 0 && first == 0x0C) {                  /* the mine thrower */
         if (MEM8(A + 1) > 0) return ACT_LOADED;
-        if (hle_call_guest(0x453820u, 0, NULL) != 0) return ACT_MINES;
+        if (hle_call_guest(fn(0x453820u), 0, NULL) != 0) return ACT_MINES;
         uint32_t pl = A_PLAYER;
-        hle_call_guest(0x453640u, 1, &pl);
-        hle_call_guest(0x454A50u, 0, NULL);
+        hle_call_guest(fn(0x453640u), 1, &pl);
+        hle_call_guest(fn(0x454A50u), 0, NULL);
     }
     uint16_t unlimited = (MEM8(A + 2) & 3) == 3 ? 3 : 0;
     uint8_t before = MEM8(A), was_a = MEM8(A + 1), item_b = MEM8(B), was_b = MEM8(B + 1);
