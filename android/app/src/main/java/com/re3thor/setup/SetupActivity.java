@@ -359,6 +359,9 @@ public final class SetupActivity extends Activity {
             t.setPadding((int) (24 * dp), (int) (3 * dp), (int) (24 * dp), (int) (3 * dp));
             int i = items.size();
             t.setOnClickListener(v -> { if (usable(i)) { select(i); take.run(); } });
+            // A tap still works; but no Android focus, whose outline would show over the glow.
+            t.setFocusable(false);
+            t.setDefaultFocusHighlightEnabled(false);
             items.add(t);
             takes.add(take);
             sides.add(side);
