@@ -101,8 +101,9 @@ final class HudView extends View {
     // Drag moves the map, pinch zooms it, double-tap (or the corner button) makes it fill the
     // whole screen. After a drag the map stays put until the follow button is tapped or Jill
     // goes through a door. Long-press stays the clear-explored-rooms gesture. On the Items page
-    // a tap uses a slot, a drag from one slot onto another combines them and a long-press shows
-    // the item's name.
+    // a tap uses a slot, a drag from one slot onto another combines them (or swaps them when
+    // they don't combine, or moves the item to an empty slot), a long-press shows the item's
+    // name and the button beside the full-screen one sorts the slots.
 
     private final GestureDetector gestures;
     private final ScaleGestureDetector pinch;
@@ -139,7 +140,11 @@ final class HudView extends View {
     private boolean flipY;                        // room-outline map: z grows upward
     private String lastRoom;
     private final RectF mapArea = new RectF(), bigButton = new RectF(), followButton = new RectF(),
-            itemsButton = new RectF();
+            itemsButton = new RectF(), sortButton = new RectF();
+    private boolean askSort;                      // a sort request waiting for the game
+    private boolean doneAll;                      // ... done: every slot flashes
+    private long sortRefusedTime;
+    private String sortRefusedText;
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
@@ -216,6 +221,7 @@ final class HudView extends View {
             return true;
         }
         if (itemsButton.contains(x, y)) { items = !items; chooseFrom = -1; invalidate(); return true; }
+        if (items && sortButton.contains(x, y)) { sortSlots(); return true; }
         if (items) for (int i = 0; i < cells.size(); i++)
             if (cells.get(i).contains(x, y)) { tapSlot(i); return true; }
         if (followButton.contains(x, y)) { follow = true; invalidate(); return true; }
@@ -259,6 +265,7 @@ final class HudView extends View {
             }
         }
         drawItemsButton(c, area, u);
+        drawSortButton(c, u);
         if (follow || items) { followButton.setEmpty(); return; }
         followButton.set(bigButton.left - gap - s, bigButton.top, bigButton.left - gap, bigButton.bottom);
         buttonBack(c, followButton);
@@ -299,6 +306,41 @@ final class HudView extends View {
             c.drawLine(cx - d / 3, cy - d, cx - d / 3, cy + t, stroke);
             c.drawLine(cx + d / 3, cy - t, cx + d / 3, cy + d, stroke);
         }
+    }
+
+    /** Items page, left of the full-screen button: sorts the slots. Three bars, longest first;
+     *  a refusal shows beside it for a moment. */
+    private void drawSortButton(Canvas c, float u) {
+        if (!items || state == null || !state.inPlay() || state.slots.length == 0) { sortButton.setEmpty(); return; }
+        float s = bigButton.width(), gap = 1.5f * u;
+        sortButton.set(bigButton.left - gap - s, bigButton.top, bigButton.left - gap, bigButton.bottom);
+        buttonBack(c, sortButton);
+        long now = SystemClock.uptimeMillis();
+        boolean refused = now - sortRefusedTime < REFUSED_MS;
+        stroke.setColor(askSort ? PLAYER : refused ? DANGER : TEXT);
+        stroke.setStrokeWidth(0.6f * u);
+        float x0 = sortButton.left + s * 0.25f, w = s * 0.5f, cy = sortButton.centerY(), dy = s * 0.18f;
+        for (int k = 0; k < 3; k++) c.drawLine(x0, cy + (k - 1) * dy, x0 + w * (1 - k * 0.3f), cy + (k - 1) * dy, stroke);
+        if (refused) {
+            text.setTextSize(3.6f * u);
+            float tw = text.measureText(sortRefusedText), th = text.getTextSize();
+            tmp.set(sortButton.left - gap - tw - 2 * u, sortButton.centerY() - th * 0.5f - 1.2f * u,
+                    sortButton.left - gap, sortButton.centerY() + th * 0.5f + 1.2f * u);
+            fill.setColor(0xD0000000);
+            c.drawRoundRect(tmp, 0.8f * u, 0.8f * u, fill);
+            text.setColor(DANGER);
+            c.drawText(sortRefusedText, tmp.left + u, sortButton.centerY() + th * 0.35f, text);
+        }
+    }
+
+    /** The sort button: weapons, ammo, healing, gunpowder, the rest (re3_hud.c sort_now). */
+    private void sortSlots() {
+        if (askSlot >= 0 || askSort || chooseFrom >= 0) return;
+        askSeq = NativeState.requestSort();
+        askSort = askSeq >= 0;
+        askTime = SystemClock.uptimeMillis();
+        performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+        invalidate();
     }
 
     private void buttonBack(Canvas c, RectF r) {
@@ -344,6 +386,7 @@ final class HudView extends View {
         bigButton.setEmpty();
         followButton.setEmpty();
         itemsButton.setEmpty();
+        sortButton.setEmpty();
         if (state != null && state.inPlay() && !state.roomId().equals(lastRoom)) {
             lastRoom = state.roomId();                       // through a door: follow Jill again
             follow = true;
@@ -820,7 +863,14 @@ final class HudView extends View {
             if (id == 0) fill.setAlpha(110);
             c.drawRoundRect(cell, 1.5f * u, 1.5f * u, fill);
             fill.setAlpha(255);
-            if ((i == doneSlot || i == doneFrom) && now - doneTime < DONE_MS) {   // done: a green flash
+            if (dragging && i != dragSlot && i == slotAt(dragX, dragY)) {   // where it would drop
+                stroke.setColor(PLAYER);
+                stroke.setStrokeWidth(0.6f * u);
+                tmp.set(cell);
+                tmp.inset(0.3f * u, 0.3f * u);
+                c.drawRoundRect(tmp, 1.3f * u, 1.3f * u, stroke);
+            }
+            if ((doneAll ? id != 0 : i == doneSlot || i == doneFrom) && now - doneTime < DONE_MS) {   // done: a green flash
                 float k = 1 - (now - doneTime) / (float) DONE_MS;
                 fill.setColor(FINE);
                 fill.setAlpha((int) (70 * k));
@@ -843,13 +893,6 @@ final class HudView extends View {
                 c.drawRoundRect(tmp, 1.3f * u, 1.3f * u, stroke);
             }
             boolean lifted = dragging && i == dragSlot;
-            if (dragging && i != dragSlot && i == slotAt(dragX, dragY)) {   // where it would drop
-                stroke.setColor(PLAYER);
-                stroke.setStrokeWidth(0.6f * u);
-                tmp.set(cell);
-                tmp.inset(0.3f * u, 0.3f * u);
-                c.drawRoundRect(tmp, 1.3f * u, 1.3f * u, stroke);
-            }
             Bitmap pic = picture(id);
             if (pic != null) {
                 RectF space = new RectF(cell.left + 2 * u, cell.top + 2 * u, cell.right - 2 * u, cell.bottom - ch * 0.28f);
@@ -991,7 +1034,7 @@ final class HudView extends View {
      *  Taps while a request is out are ignored, so a double tap can't use two herbs. */
     private void tapSlot(int i) {
         GameState s = state;
-        if (s == null || i >= s.slots.length || askSlot >= 0) return;
+        if (s == null || i >= s.slots.length || askSlot >= 0 || askSort) return;
         int id = s.slots[i][0];
         boolean weapon = Weapons.isWeapon(id), heal = id >= 0x20 && id <= 0x2A;
         if (!(weapon || heal) || (weapon && i == s.equipSlot && id == s.equipId)) return;
@@ -1004,11 +1047,12 @@ final class HudView extends View {
     }
 
     /** An item dragged onto another: the game combines them as the item menu's Combine does
-     *  (reload, merge ammo, mix herbs or parts), or says why not on the slot dropped on. */
+     *  (reload, merge ammo, mix herbs or parts), or says why not on the slot dropped on. Onto an
+     *  empty slot, or an item it doesn't combine with, the two slots swap. */
     private void combineSlots(int from, int to, int choice) {
         GameState s = state;
-        if (s == null || askSlot >= 0 || from >= s.slots.length || to >= s.slots.length) return;
-        if (s.slots[from][0] == 0 || s.slots[to][0] == 0) return;
+        if (s == null || askSlot >= 0 || askSort || from >= s.slots.length || to >= s.slots.length) return;
+        if (s.slots[from][0] == 0) return;
         askSeq = NativeState.requestCombine(from, to, choice);
         askSlot = askSeq < 0 ? -1 : to;
         askFrom = from;
@@ -1018,8 +1062,20 @@ final class HudView extends View {
 
     /** Follows the game's answer to the waiting request. */
     private void followAsk() {
-        if (askSlot < 0) return;
+        if (askSlot < 0 && !askSort) return;
         long now = SystemClock.uptimeMillis();
+        if (askSort) {
+            if (state != null && state.actSeq == askSeq) {
+                int r = state.actResult;
+                if (r == GameState.ACT_DONE) { doneAll = true; doneTime = now; }
+                else {
+                    sortRefusedText = r == GameState.ACT_NONEED ? "Already sorted" : refusal(r);
+                    if (sortRefusedText != null) sortRefusedTime = now;
+                }
+                askSort = false;
+            } else if (now - askTime > ASK_MS) askSort = false;
+            return;
+        }
         if (state != null && state.actSeq == askSeq) {
             int r = state.actResult;
             if (r == GameState.ACT_CHOOSE && askFrom >= 0 && askFrom < state.slots.length && askSlot < state.slots.length) {
@@ -1031,6 +1087,7 @@ final class HudView extends View {
                 chooseItems[1] = state.actOption2;
             }
             if (r == GameState.ACT_DONE) {
+                doneAll = false;
                 doneSlot = askSlot;
                 doneFrom = askFrom;
                 doneTime = now;

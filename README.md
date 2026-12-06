@@ -32,6 +32,9 @@ ignores. Not affiliated with or endorsed by Capcom. Resident Evil is a trademark
     merge ammo, mix herbs, load enhanced rounds, swap grenade launcher rounds
   - make rounds: drag the reloading tool onto gunpowder (or gunpowder onto grenade rounds);
     once the game would offer enhanced rounds, the page asks which to make
+  - drag an item onto an empty slot to move it there, or onto one it doesn't combine with
+    to swap the two; the Sort button (beside full-screen) puts weapons first, then ammo,
+    healing items, gunpowder and the reloading tool, then everything else
   - long-press a slot to see the item's name
   - it works while Jill is free to move (not while aiming, or with the game's own menu or
     map open) and follows the game's own rules: the slot flashes green when it's done, or

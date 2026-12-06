@@ -374,13 +374,72 @@ static int mix_powder(uint32_t inv, int src, int dst, uint32_t e, int choice) {
     return ACT_DONE;
 }
 
+/* ---- rearranging ----
+ * The game itself never reorders the slots, but nothing ties an item to its slot other than
+ * the equipped slot number (+0x128), which follows the weapon here. The status screen's
+ * pictures are reloaded through the flag set after every action (re3_actions_poll). */
+static void follow_equip(uint32_t inv, const int *to, int n) {
+    uint8_t eq = MEM8(inv + 0x128);
+    if (eq < n) MEM8(inv + 0x128) = (uint8_t)to[eq];
+}
+
+static int swap_slots(uint32_t inv, int a, int b) {
+    if (!jill_free("move", b)) return ACT_BUSY;
+    int n = slot_count(), to[10];
+    for (int i = 0; i < n; i++) to[i] = i;
+    to[a] = b, to[b] = a;
+    uint32_t t = MEM32(inv + 4u * a);
+    MEM32(inv + 4u * a) = MEM32(inv + 4u * b);
+    MEM32(inv + 4u * b) = t;
+    follow_equip(inv, to, n);
+    fprintf(stderr, "[act] move slot %d <-> %d\n", a, b);
+    return ACT_DONE;
+}
+
+/* Sort order: weapons, their ammo, healing items, gunpowder and the reloading tool, then
+ * everything else (keys, files...); by item number inside each group; empty slots last. */
+static int sort_group(uint8_t item) {
+    if (item >= 0x01 && item <= 0x14) return 0;
+    if (item >= 0x15 && item <= 0x1F) return 1;
+    if (item >= 0x20 && item <= 0x2A) return 2;
+    if ((item >= 0x61 && item <= 0x6D) || item == 0x82) return 3;
+    return 4;
+}
+
+static int sort_now(void) {
+    uint32_t inv = MEM32(A_INV_PTR);
+    if (inv != A_SLOTS) return ACT_BAD;
+    if (!jill_free("sort", 0)) return ACT_BUSY;
+    int n = slot_count(), order[10], to[10];
+    uint32_t was[10];
+    for (int i = 0; i < n; i++) order[i] = i, was[i] = MEM32(inv + 4u * i);
+    for (int i = 1; i < n; i++)                        /* insertion sort: stable */
+        for (int j = i; j > 0; j--) {
+            uint8_t x = (uint8_t)was[order[j - 1]], y = (uint8_t)was[order[j]];
+            int kx = x ? sort_group(x) << 8 | x : 0x10000, ky = y ? sort_group(y) << 8 | y : 0x10000;
+            if (kx <= ky) break;
+            int t = order[j]; order[j] = order[j - 1]; order[j - 1] = t;
+        }
+    int moved = 0;
+    for (int i = 0; i < n; i++) {
+        to[order[i]] = i;
+        moved |= order[i] != i;
+        MEM32(inv + 4u * i) = was[order[i]];
+    }
+    if (!moved) return ACT_NONEED;
+    follow_equip(inv, to, n);
+    fprintf(stderr, "[act] sort\n");
+    return ACT_DONE;
+}
+
 static int combine_now(int src, int dst, int choice) {
     uint32_t inv = MEM32(A_INV_PTR);
     int n = slot_count();
     if (inv != A_SLOTS || src < 0 || src >= n || dst < 0 || dst >= n || src == dst) return ACT_BAD;
     uint8_t is = MEM8(inv + 4u * src), id = MEM8(inv + 4u * dst);
-    uint32_t e = is && id ? combine_entry(is, id) : 0;
-    if (!e) return ACT_NOMIX;
+    if (!is) return ACT_BAD;
+    uint32_t e = id ? combine_entry(is, id) : 0;
+    if (!e) return swap_slots(inv, src, dst);       /* onto an empty slot or no recipe: rearrange */
     uint8_t type = MEM8(e), first = MEM8(e + 1), res = MEM8(e + 3), extra = MEM8(e + 4);
     if (type >= 6) return ACT_MENU;
     if (type == 2 || type == 5) return mix_powder(inv, src, dst, e, choice);
@@ -503,7 +562,7 @@ void re3_actions_poll(void) {
     g_act_req = -1;
     int a = req & 0x0F, choice = (req >> 4) & 0x0F, b = (req >> 8) & 0xFF;
     g_act_options = 0;
-    int r = b == 0xFF ? use_now(a) : combine_now(a, b, choice);
+    int r = b == 0xFF ? use_now(a) : b == 0xFE ? sort_now() : combine_now(a, b, choice);
     /* the status screen keeps each slot's picture, and the EQUIP box's, in VRAM: this flag in
      * its work (0xA35EE0 + 0x14, set by the game too when slots shift, 0x4DEB46) has it load
      * them all again the next time it opens (0x45DD8B) */
@@ -518,6 +577,15 @@ JNIEXPORT jint JNICALL Java_com_re3thor_hud_NativeState_use(JNIEnv *env, jclass 
     int seq = (g_act_seq + 1) & 0x7FFF;
     g_act_seq = seq;
     g_act_req = seq << 16 | 0xFF00 | (slot & 0xFF);
+    return seq;
+}
+
+/* Queue "sort the slots" (sort_now). */
+JNIEXPORT jint JNICALL Java_com_re3thor_hud_NativeState_sort(JNIEnv *env, jclass cls) {
+    (void)env, (void)cls;
+    int seq = (g_act_seq + 1) & 0x7FFF;
+    g_act_seq = seq;
+    g_act_req = seq << 16 | 0xFE00;
     return seq;
 }
 

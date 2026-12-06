@@ -15,8 +15,21 @@ final class NativeState {
     static native int use(int slot);
 
     /** Asks the game to combine the item in slot src with the one in slot dst (src dragged onto
-     *  dst). choice answers GameState.ACT_CHOOSE: 0 not asked yet, 1 the first item, 2 the second. */
+     *  dst); with no recipe for the pair, or dst empty, the two slots swap instead.
+     *  choice answers GameState.ACT_CHOOSE: 0 not asked yet, 1 the first item, 2 the second. */
     static native int combine(int src, int dst, int choice);
+
+    /** Asks the game to sort Jill's slots (weapons, ammo, healing, gunpowder, the rest). */
+    static native int sort();
+
+    /** {@link #sort}, or -1 when the game library isn't loaded. */
+    static int requestSort() {
+        try {
+            return sort();
+        } catch (UnsatisfiedLinkError e) {
+            return -1;
+        }
+    }
 
     /** The game's own name for an item (as its status screen shows it), or null. */
     static native String itemName(int item);
