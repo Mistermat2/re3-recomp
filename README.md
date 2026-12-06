@@ -6,6 +6,8 @@ Android app for the AYN Thor with a live tracker on the bottom screen.
 This repository contains tools and runtime code only. It never contains game code or data:
 everything generated from the user's own game files goes to `gen/` and `out/`, which git
 ignores. Not affiliated with or endorsed by Capcom. Resident Evil is a trademark of Capcom.
+The code here is under the MIT license (LICENSE); it builds on
+[pcrecomp](https://github.com/sp00nznet/pcrecomp) (MIT). You need your own copy of the game.
 
 <p align="center">
   <img src="docs/images/dual-screen-main-hall.jpg" width="640"
