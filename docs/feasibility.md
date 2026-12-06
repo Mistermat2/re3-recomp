@@ -179,3 +179,4 @@ it, so it only supports the DRM-free GOG files.
   (the llvm-mingw toolchain already here builds i686 Windows code).
 - Stage 2: SDL2 (and SDL2_ttf if win32hle needs it), pl_mpeg.
 - Stage 3: Android NDK (about 1 GB) and SDL2 for Android.
+- Launcher icon: the game's own, from the user's GOG install. tools/game_icon.py (run at the end of build_android.sh) takes the 256 px PNG inside goggame-*.ico and writes an adaptive icon into build/gameres (game-derived, never committed): the round badge on a dark tile, inset 15 dp so every launcher shape keeps it whole. Gradle adds build/gameres and picks the icon through manifest placeholders; without it the APK has a drawn icon in res/ (the two screens with a heartbeat and the tracker map).

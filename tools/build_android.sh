@@ -4,7 +4,9 @@
 #   libmain.so  the lifted game (gen/c, from tools/lift.py) + pcrecomp's win32hle + runtime/host
 # Then package with Gradle in android/. Game-derived output: never commit or share it.
 #
-# Env (defaults are this PC's): ANDROID_HOME, NDK, SDL2_SRC, PCRECOMP, PLMPEG, JOBS, OPT
+# Also the launcher icon, from the game's own icon in the GOG install, into build/gameres.
+#
+# Env (defaults are this PC's): ANDROID_HOME, NDK, SDL2_SRC, PCRECOMP, PLMPEG, JOBS, OPT, GAME_DIR
 set -eu
 HERE=$(cd "$(dirname "$0")/.." && (pwd -W 2>/dev/null || pwd))
 ANDROID_HOME=${ANDROID_HOME:-C:/Users/you/dev-tools/android-sdk}
@@ -68,3 +70,6 @@ for p in $pids; do wait "$p" || fail=1; done
 [ $fail = 0 ] || { echo "compile failed" >&2; exit 1; }
 $CC -shared -o "$OUT/libmain.so" $OBJS -L"$OUT" -lSDL2 -llog -landroid -lm -Wl,--no-undefined
 ls -la "$OUT"
+
+# --- launcher icon: the game's own (goggame-*.ico), when the install has it ---
+python "$HERE/tools/game_icon.py" "${GAME_DIR:-C:/Program Files/GOG Galaxy/Games/Resident Evil 3}" "$HERE/build/gameres"
