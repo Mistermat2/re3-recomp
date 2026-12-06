@@ -23,6 +23,6 @@ PY="$HERE/.venv/Scripts/python.exe"; [ -x "$PY" ] || PY="$HERE/.venv/bin/python"
 RUNTIME_ONLY=1 sh "$HERE/tools/build_android.sh"
 HERE="$HERE" PCRECOMP="$PCRECOMP" PLMPEG="$PLMPEG" TERMUX="$HERE/build/termux" \
   NDK_TC="$(ls -d "$NDK"/toolchains/llvm/prebuilt/* | head -1)" "$PY" "$HERE/tools/pack_ondevice.py"
-( cd "$HERE/android" && JAVA_HOME="$JDK" ANDROID_HOME="$ANDROID_HOME" "$GRADLE" --no-daemon -q -Pondevice=true assembleDebug )
+( cd "$HERE/android" && JAVA_HOME="$JDK" ANDROID_HOME="$ANDROID_HOME" "$GRADLE" --no-daemon -q -Pondevice=true clean assembleDebug )
 cp "$HERE/android/app/build/outputs/apk/debug/app-debug.apk" "$HERE/build/re3-ondevice.apk"
 ls -la "$HERE/build/re3-ondevice.apk"
