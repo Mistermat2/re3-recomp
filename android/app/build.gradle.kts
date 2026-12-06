@@ -8,6 +8,10 @@ plugins {
 // without it the APK has the drawn icon in res/.
 val gameRes = rootProject.file("../build/gameres")
 val gameIcon = gameRes.resolve("mipmap-anydpi-v26/ic_game.xml").isFile
+// The SHA-256 of the ResidentEvil3.exe the build was lifted from (tools/lift.py writes it): the
+// setup screen only accepts that exe.
+val exeSha = rootProject.file("../gen/exe.sha256").let { if (it.isFile) it.readText().trim() else "" }
+
 android {
     namespace = "com.re3thor.game"
     compileSdk = 36
@@ -19,6 +23,7 @@ android {
         versionCode = 1
         versionName = "0.1"
         ndk { abiFilters += listOf("arm64-v8a") }
+        buildConfigField("String", "GAME_EXE_SHA256", "\"$exeSha\"")
         manifestPlaceholders["appIcon"] = if (gameIcon) "@mipmap/ic_game" else "@mipmap/ic_launcher"
         manifestPlaceholders["appRoundIcon"] = if (gameIcon) "@mipmap/ic_game" else "@mipmap/ic_launcher_round"
     }
@@ -29,6 +34,8 @@ android {
             if (gameIcon) res.directories.add(gameRes.path)
         }
     }
+
+    buildFeatures { buildConfig = true }
 
     packaging { jniLibs { useLegacyPackaging = true } }
 

@@ -8,3 +8,11 @@ everything generated from the user's own game files goes to `gen/` and `out/`, w
 ignores.
 
 Status and plan: [docs/feasibility.md](docs/feasibility.md).
+
+## Putting the game on the device
+
+Copy your GOG Resident Evil 3 folder (the one with ResidentEvil3.exe and Rofs1-15.dat) to the
+device, for example to `Download/RE3`, then open the app and choose that folder. The app checks
+the exe is the GOG build this APK was made from, copies the game into its own folder and builds
+the tracker's maps. The copy in Download can be deleted afterwards. The Steam release is not
+supported: its exe is DRM-wrapped.

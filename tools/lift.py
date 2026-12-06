@@ -41,6 +41,9 @@ def main():
         print(f'applied {p}')
     gen = os.path.join(HERE, 'gen')
     os.makedirs(gen, exist_ok=True)
+    # The app's setup screen only accepts this exact exe (the build's libmain.so is made from it).
+    with open(os.path.join(gen, 'exe.sha256'), 'w') as f:
+        f.write(hashlib.sha256(data).hexdigest() + '\n')
     subprocess.run([sys.executable, '-m', 'tools', exe, '--all',
                     '--output', os.path.join(gen, 'c'),
                     '--pe-json', os.path.join(gen, 'pe.json'),
