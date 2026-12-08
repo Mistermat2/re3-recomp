@@ -139,6 +139,12 @@ public class GameActivity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        // The game's folder, for the native side: set before SDL starts the game's thread.
+        try {
+            android.system.Os.setenv(GameFiles.ENV_DIR, String.valueOf(GameFiles.dir(this)), true);
+        } catch (android.system.ErrnoException e) {
+            Log.w("game", "cannot set " + GameFiles.ENV_DIR, e);
+        }
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // Only frames the window really drew are reported.
@@ -185,7 +191,7 @@ public class GameActivity extends SDLActivity {
         Display bottom = HudPresentation.findDisplay(this, getDisplay());
         if (bottom == null) { Log.i("re3", "no second screen: no tracker"); return; }
         try {
-            hud = new HudPresentation(this, bottom, getExternalFilesDir(null));
+            hud = new HudPresentation(this, bottom, GameFiles.dir(this));
             hud.setOnDismissListener(d -> { if (hud == d) hud = null; });
             hud.show();
         } catch (WindowManager.InvalidDisplayException e) {

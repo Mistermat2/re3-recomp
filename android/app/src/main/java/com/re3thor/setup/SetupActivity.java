@@ -28,6 +28,7 @@ import android.widget.TextView;
 
 import com.re3thor.game.BuildConfig;
 import com.re3thor.game.GameActivity;
+import com.re3thor.game.GameFiles;
 
 import org.json.JSONObject;
 
@@ -82,8 +83,8 @@ public final class SetupActivity extends Activity {
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
-        gameDir = getExternalFilesDir(null);
-        prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        gameDir = GameFiles.dir(this);
+        prefs = getSharedPreferences(GameFiles.prefs(PREFS), MODE_PRIVATE);
         boolean force = getIntent().getBooleanExtra(EXTRA_SETUP, false);
         if (!force && gameReady(gameDir)) {
             boolean built = gamesBuilt();

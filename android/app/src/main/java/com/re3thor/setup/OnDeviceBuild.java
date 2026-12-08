@@ -90,7 +90,7 @@ final class OnDeviceBuild {
         File files = c.getFilesDir();
         File tc = new File(files, "toolchain"), work = new File(files, "build"), game = new File(files, "game");
         String bin = c.getApplicationInfo().nativeLibraryDir;
-        File log = new File(c.getExternalFilesDir(null), g.log);
+        File log = new File(com.re3thor.game.GameFiles.dir(c), g.log);
         try (PrintWriter out = new PrintWriter(new FileOutputStream(log), true)) {
             long t0 = System.currentTimeMillis();
             p.step("Unpacking the build tools…");

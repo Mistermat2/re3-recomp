@@ -188,7 +188,9 @@ static void *watchdog(void *arg) {
 
 int main(int argc, char **argv) {
 #ifdef __ANDROID__
-    const char *ext = SDL_AndroidGetExternalStoragePath();
+    /* the app's folder, or the game's own folder in it when the app holds several games */
+    const char *ext = getenv("RE3_DIR");
+    if (!ext || !*ext) ext = SDL_AndroidGetExternalStoragePath();
     snprintf(g_dir, sizeof g_dir, "%s", ext ? ext : ".");
     const char *which = argc > 1 ? argv[1] : NULL;         /* the app's argument: the exe */
 #else
