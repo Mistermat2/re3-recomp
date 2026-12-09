@@ -62,9 +62,13 @@ final class HudView extends View {
     private final Matrix m = new Matrix();
     private final RectF tmp = new RectF();
 
-    HudView(Context ctx, Progress progress) {
+    HudView(Context ctx, Progress progress) { this(ctx, progress, false); }
+
+    /** mini: the mini-map over the game (MiniMap), the map alone in a corner. */
+    HudView(Context ctx, Progress progress, boolean mini) {
         super(ctx);
         this.progress = progress;
+        this.mini = mini;
         setFocusable(false);
         stroke.setStyle(Paint.Style.STROKE);
         dashed.setStyle(Paint.Style.STROKE);
@@ -148,6 +152,7 @@ final class HudView extends View {
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        if (mini) return miniTouch(e);
         if (items && dragTouch(e)) return true;
         pinch.onTouchEvent(e);
         gestures.onTouchEvent(e);
@@ -375,8 +380,66 @@ final class HudView extends View {
     void setMessage(String msg) { message = msg; invalidate(); }
     boolean hasMap() { return map != null; }
 
+    // ---------------------------------------------------------------- mini-map
+    // Over the game, in its top-left corner: the map around the player and the room's name on a
+    // dark glass panel, only while in play (not with the game's own map or menu open). A tap on
+    // it makes it bigger, another smaller again. The view covers the whole game; touches outside
+    // the panel go through to what's below.
+
+    private final boolean mini;
+    private boolean miniLarge;
+    private final RectF miniRect = new RectF();
+    private float miniDownX, miniDownY;
+
+    private boolean miniTouch(MotionEvent e) {
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                if (!miniRect.contains(e.getX(), e.getY())) return false;
+                miniDownX = e.getX();
+                miniDownY = e.getY();
+                return true;
+            case MotionEvent.ACTION_UP:
+                if (Math.hypot(e.getX() - miniDownX, e.getY() - miniDownY) < 3 * slop) {
+                    miniLarge = !miniLarge;
+                    invalidate();
+                }
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    private void drawMini(Canvas c) {
+        int w = getWidth(), h = getHeight();
+        GameState s = state;
+        miniRect.setEmpty();
+        if (map == null || s == null || !s.inPlay() || s.menuOpen()) { postInvalidateDelayed(250); return; }
+        // large stays above the touch stick (its top at 0.47 of the height)
+        float rw = w * (miniLarge ? 0.42f : 0.25f), rh = h * (miniLarge ? 0.44f : 0.36f);
+        miniRect.set(w * 0.012f, h * 0.02f, w * 0.012f + rw, h * 0.02f + rh);
+        float u = rh / 60f;
+        fill.setColor(0xC8101114);
+        c.drawRoundRect(miniRect, 2 * u, 2 * u, fill);
+        float title = 7 * u;
+        RectF area = new RectF(miniRect.left + u, miniRect.top + u, miniRect.right - u, miniRect.bottom - title - u);
+        c.save();
+        c.clipRect(area);
+        if (gameMap != null && gameMap.links.containsKey(s.roomId())) drawGameMap(c, area, u);
+        else drawMap(c, area, u);
+        c.restore();
+        text.setColor(TEXT);
+        String room = roomTitle(s);
+        fitText(room, miniRect.width() - 4 * u, title * 0.62f);
+        c.drawText(room, miniRect.left + 2 * u, miniRect.bottom - u - title * 0.3f, text);
+        stroke.setColor(0x55FFFFFF);
+        stroke.setStrokeWidth(Math.max(1f, 0.3f * u));
+        c.drawRoundRect(miniRect, 2 * u, 2 * u, stroke);
+        postInvalidateDelayed(66);
+    }
+
     @Override
     protected void onDraw(Canvas c) {
+        if (mini) { drawMini(c); return; }
         int w = getWidth(), h = getHeight();
         float u = Math.min(w, h) / 100f;                    // layout unit: 1% of the short side
         c.drawColor(BG);

@@ -73,6 +73,16 @@ static void open_pads(void) {
 
 void re3_actions_poll(void);                           /* re3_hud.c */
 
+/* The on-screen touch controls (TouchPad.java): the pad buttons they hold, 1 << B_*. They
+ * press the same keys as the real pad, through the same map. */
+static volatile int g_touch;
+
+__attribute__((visibility("default")))
+void Java_com_re3thor_game_TouchPad_nativeHold(void *env, void *cls, int bits) {
+    (void)env, (void)cls;
+    __atomic_store_n(&g_touch, bits, __ATOMIC_RELAXED);
+}
+
 static void pad_poll(void) {
     if ((g_polls++ % 60) == 0) open_pads();
     static const SDL_GameControllerButton k_btn[B_N] = {
@@ -99,6 +109,9 @@ static void pad_poll(void) {
         for (int b = 0; b < B_N; b++)
             if (held[b] && g_map[b]) want[g_map[b]] = 1;
     }
+    int touch = __atomic_load_n(&g_touch, __ATOMIC_RELAXED);
+    for (int b = 0; b < B_N; b++)
+        if ((touch >> b & 1) && g_map[b]) want[g_map[b]] = 1;
     for (int vk = 1; vk < 256; vk++) {
         if (want[vk] == g_down[vk]) continue;
         g_down[vk] = want[vk];

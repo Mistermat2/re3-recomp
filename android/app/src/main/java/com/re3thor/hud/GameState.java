@@ -110,6 +110,13 @@ final class GameState {
         return String.format("%X%02X", stage + 1, room & 0xFF);
     }
 
+    /** The game's status screen, map or item box is open (0x01000000 in the game state at
+     *  0xA5C880, flag group 0's first dword; one of re3_hud.c's game_paused tests). */
+    boolean menuOpen() {
+        byte[] f = flags.get(0);
+        return f != null && f.length >= 4 && (f[3] & 0x01) != 0;
+    }
+
     /** True when the player is in control (mode 0 = not in play; 1 and 4 both seen in play). */
     boolean inPlay() {
         return game && mode != 0;

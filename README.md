@@ -53,13 +53,22 @@ files and recompiles your own ResidentEvil3.exe and RE3_MERCE.exe on the device,
     map open) and follows the game's own rules: the slot flashes green when it's done, or
     says why not ("Full", "Not now", ...)
 - The Mercenaries (Operation Mad Jackal, `RE3_MERCE.exe`) too, with the same tracker.
-- A start screen: Resident Evil 3 or The Mercenaries, and the picture size: 640x480 (the
-  default: about a third of the work of 1024x768, so the Thor runs cooler and holds 30 fps in
-  busy scenes) or 1024x768 (sharper models and text). It is the game's own setting in
-  `bio3.ini`, written before each start. TRACKER OFF on the start screen leaves the bottom
+- A start screen: Resident Evil 3 or The Mercenaries, and OPTIONS. PICTURE there is the
+  picture size: 640x480 (the default: about a third of the work of 1024x768, so the Thor runs
+  cooler and holds 30 fps in busy scenes) or 1024x768 (sharper models and text). It is the
+  game's own setting in `bio3.ini`, written before each start. TRACKER OFF leaves the bottom
   screen black; the tracker still keeps the rooms you explore, for when it is back on.
+- A mini-map for a device with one screen: the tracker's map and the room's name in the
+  game's top-left corner, while you are in play (not over the game's own map or menus). A
+  tap makes it bigger, another smaller again. MINI MAP in OPTIONS: AUTO (the default) shows
+  it when there is no second screen, ON always (also with the bottom screen), OFF never.
 - Setup on the device from your own GOG folder: no PC tools needed.
 - Soft reset: hold Select + Start for 2 s.
+- Touch controls for a device without a controller: a stick and ACTION, RUN, AIM, AIM FIRE
+  (aims, then fires while held), MAP (also skips a movie) and ITEMS. TOUCH in OPTIONS:
+  AUTO (the default) shows them while no controller is connected (a touch brings
+  them back, a controller button hides them), ON always, OFF never. The gear at the top
+  opens the layout editor: drag a control to move it, SMALLER and BIGGER resize it.
 
 ## Screenshots
 
@@ -158,8 +167,9 @@ The tracker's map is made again on the device after an update when its format ch
 - The Mercenaries: one run played (title, a stage, the result screen); the tracker's Items
   page actions in it are untested.
 - Only the GOG release, and only arm64 Android 11 or newer; laid out for the AYN Thor's two
-  screens and tested only on it. On a phone with one screen the game should run without the
-  tracker, but that is untested.
+  screens and tested only on it. On a phone with one screen the game should run with the
+  mini-map and the touch controls, but that is untested: both were tried on the Thor's top
+  screen.
 
 If something breaks, `Android/data/com.re3thor.game.ondevice/files/re3.log` (`merce.log` for
 The Mercenaries; `com.re3thor.game` instead if you built the APK with the game in it) on the

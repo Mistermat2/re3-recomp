@@ -29,6 +29,7 @@ import android.widget.TextView;
 import com.re3thor.game.BuildConfig;
 import com.re3thor.game.GameActivity;
 import com.re3thor.game.GameFiles;
+import com.re3thor.game.TouchPad;
 
 import org.json.JSONObject;
 
@@ -292,6 +293,48 @@ public final class SetupActivity extends Activity {
                 () -> "Start the game.");
         TextView merce = !merceOk ? null : menu.add("THE MERCENARIES", () -> launch(GameActivity.EXE_MERCE), null,
                 () -> "Operation Mad Jackal: get to the end before the clock runs out.");
+        TextView options = menu.add("OPTIONS", this::showOptions, null,
+                () -> "Picture, tracker, mini-map and touch controls.");
+        TextView again = menu.add("SET UP AGAIN", () -> {
+            startActivity(new Intent(this, SetupActivity.class).putExtra(EXTRA_SETUP, true));
+            finish();
+        }, null, () -> "Choose the game folder again (and copy RE3_MERCE.exe, if it is new).");
+
+        col.addView(re3);
+        if (merce != null) col.addView(merce);
+        LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(-2, -2);
+        gap.topMargin = (int) (8 * dp);
+        col.addView(options, gap);
+        col.addView(again);
+        addFooter(col);
+
+        menu.onSelect = i -> {
+            if (art == null) return;
+            View v = menu.items.get(i);
+            if (v == merce) backdrop.show(art.merce, true);
+            else if (v == re3) backdrop.show(art.re3, true);
+        };
+        boolean last = merce != null && GameActivity.EXE_MERCE.equals(prefs.getString(PREF_LAST, ""));
+        loadArt(a -> backdrop.show(last && a.merce != null ? a.merce : a.re3, true));
+        stage(backdrop, col);
+        menu.select(backFromOptions ? menu.items.indexOf(options) : last ? 1 : 0);
+        backFromOptions = false;
+    }
+
+    /** Set when the options page goes back, so the menu comes back with OPTIONS chosen. */
+    private boolean backFromOptions;
+
+    /** The settings, on a page of their own: the game's title art stays clear of them. */
+    private void showOptions() {
+        float dp = dp();
+        menu = new Menu();
+        backdrop = new Backdrop(this, 0.72f, true);   // the art dark behind the settings
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
+        col.setPadding(0, 0, 0, (int) (14 * dp));
+
         Runnable flip = () -> {
             prefs.edit().putBoolean(PREF_SHARP, !prefs.getBoolean(PREF_SHARP, false)).apply();
             menu.refresh();
@@ -308,19 +351,54 @@ public final class SetupActivity extends Activity {
                 ? "The map, your condition and your items on the bottom screen."
                 : "The bottom screen stays black. The tracker still keeps the rooms you explore.");
         menu.label(tracker, () -> "TRACKER   " + (prefs.getBoolean(GameActivity.PREF_TRACKER, true) ? "ON" : "OFF"));
-        TextView again = menu.add("SET UP AGAIN", () -> {
-            startActivity(new Intent(this, SetupActivity.class).putExtra(EXTRA_SETUP, true));
-            finish();
-        }, null, () -> "Choose the game folder again (and copy RE3_MERCE.exe, if it is new).");
+        Runnable flipMini = () -> {
+            int i = java.util.Arrays.asList(GameActivity.MINIMAPS).indexOf(GameActivity.miniMapMode(this));
+            prefs.edit().putString(GameActivity.PREF_MINIMAP, GameActivity.MINIMAPS[(i + 1) % GameActivity.MINIMAPS.length]).apply();
+            menu.refresh();
+        };
+        TextView mini = menu.add("", flipMini, flipMini, () -> {
+            switch (GameActivity.miniMapMode(this)) {
+                case GameActivity.MINIMAP_ON: return "The map in the top-left corner of the game. Tap it to make it bigger.";
+                case GameActivity.MINIMAP_OFF: return "No map over the game.";
+                default: return "The map over the game when the device has no second screen.";
+            }
+        });
+        menu.label(mini, () -> "MINI MAP   " + GameActivity.miniMapMode(this).toUpperCase(java.util.Locale.ROOT));
+        Runnable flipTouch = () -> {
+            String now = TouchPad.mode(this);
+            int i = java.util.Arrays.asList(TouchPad.MODES).indexOf(now);
+            prefs.edit().putString(TouchPad.PREF_MODE, TouchPad.MODES[(i + 1) % TouchPad.MODES.length]).apply();
+            menu.refresh();
+        };
+        TextView touch = menu.add("", flipTouch, flipTouch, () -> {
+            switch (TouchPad.mode(this)) {
+                case TouchPad.MODE_ON: return "On-screen controls always. The gear at the top changes their layout.";
+                case TouchPad.MODE_OFF: return "No on-screen controls.";
+                default: return "On-screen controls when no controller is connected. A touch shows them, a controller button hides them.";
+            }
+        });
+        menu.label(touch, () -> "TOUCH   " + TouchPad.mode(this).toUpperCase(java.util.Locale.ROOT));
+        Runnable back = () -> { backFromOptions = true; showMenu(); };
+        TextView done = menu.add("BACK", back, null, () -> "Back to the games.");
+        menu.back = back;
 
-        col.addView(re3);
-        if (merce != null) col.addView(merce);
+        col.addView(picture);
+        col.addView(tracker);
+        col.addView(mini);
+        col.addView(touch);
         LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(-2, -2);
         gap.topMargin = (int) (8 * dp);
-        col.addView(picture, gap);
-        col.addView(tracker);
-        col.addView(again);
+        col.addView(done, gap);
+        addFooter(col);
 
+        loadArt(a -> backdrop.show(a.re3, true));
+        stage(backdrop, col);
+        menu.select(0);
+    }
+
+    /** The help line under the menu and the keys it takes. */
+    private void addFooter(LinearLayout col) {
+        float dp = dp();
         TextView help = text(13, PALE);
         help.setPadding(0, (int) (10 * dp), 0, (int) (4 * dp));
         help.setMinLines(1);
@@ -329,19 +407,9 @@ public final class SetupActivity extends Activity {
 
         TextView keys = text(11, DIM);
         keys.setLetterSpacing(0.15f);
-        keys.setText("▲ ▼  MOVE      Ⓐ  SELECT");
+        keys.setText(menu.back != null ? "▲ ▼  MOVE      ◀ ▶  CHANGE      Ⓐ  SELECT      Ⓑ  BACK"
+                : "▲ ▼  MOVE      Ⓐ  SELECT");
         col.addView(keys);
-
-        menu.onSelect = i -> {
-            if (art == null) return;
-            View v = menu.items.get(i);
-            if (v == merce) backdrop.show(art.merce, true);
-            else if (v == re3) backdrop.show(art.re3, true);
-        };
-        boolean last = merce != null && GameActivity.EXE_MERCE.equals(prefs.getString(PREF_LAST, ""));
-        loadArt(a -> backdrop.show(last && a.merce != null ? a.merce : a.re3, true));
-        stage(backdrop, col);
-        menu.select(last ? 1 : 0);
     }
 
     // ---------------------------------------------------------------- the menu
@@ -357,6 +425,8 @@ public final class SetupActivity extends Activity {
         private final List<java.util.function.Supplier<String>> helps = new ArrayList<>(), labels = new ArrayList<>();
         TextView help;
         java.util.function.IntConsumer onSelect;
+        /** B (or Back) on a page under the menu: back to it. Null on the menu itself. */
+        Runnable back;
         private int sel = -1;
         private android.animation.ObjectAnimator pulse;
 
@@ -438,6 +508,11 @@ public final class SetupActivity extends Activity {
                 case KeyEvent.KEYCODE_ENTER:
                 case KeyEvent.KEYCODE_DPAD_CENTER:
                     if (!down && sel >= 0 && usable(sel)) takes.get(sel).run();
+                    return true;
+                case KeyEvent.KEYCODE_BUTTON_B:
+                case KeyEvent.KEYCODE_BACK:
+                    if (back == null || launching) return false;
+                    if (!down) back.run();
                     return true;
                 default:
                     return false;
