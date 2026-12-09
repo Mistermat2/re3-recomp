@@ -188,6 +188,9 @@ static void *watchdog(void *arg) {
 
 int main(int argc, char **argv) {
 #ifdef __ANDROID__
+    /* landscape only: the runtime makes a resizable window, which SDL otherwise lets turn to
+       portrait on a phone held upright (the Thor is landscape anyway) */
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     /* the app's folder, or the game's own folder in it when the app holds several games */
     const char *ext = getenv("RE3_DIR");
     if (!ext || !*ext) ext = SDL_AndroidGetExternalStoragePath();
