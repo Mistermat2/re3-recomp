@@ -194,10 +194,28 @@ public class GameActivity extends SDLActivity {
             hud = new HudPresentation(this, bottom, GameFiles.dir(this));
             hud.setOnDismissListener(d -> { if (hud == d) hud = null; });
             hud.show();
+            if (!trackerShown(this)) hide(hud);
         } catch (WindowManager.InvalidDisplayException e) {
             Log.w("re3", "tracker could not open on display " + bottom.getDisplayId(), e);
             hud = null;
         }
+    }
+
+    /** The start screen's settings (SharedPreferences "start", GameFiles.prefs) and its TRACKER
+     *  setting: off leaves the bottom screen black. */
+    public static final String PREFS = "start", PREF_TRACKER = "tracker";
+
+    public static boolean trackerShown(android.content.Context c) {
+        return c.getSharedPreferences(GameFiles.prefs(PREFS), MODE_PRIVATE).getBoolean(PREF_TRACKER, true);
+    }
+
+    /** The tracker unseen: a black screen. It still follows the game, so what it keeps (the rooms
+     *  explored) stays up to date for when it is shown again. */
+    private static void hide(android.app.Presentation p) {
+        p.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.BLACK));
+        android.view.ViewGroup content = p.findViewById(android.R.id.content);
+        if (content != null) for (int i = 0; i < content.getChildCount(); i++)
+            content.getChildAt(i).setVisibility(android.view.View.INVISIBLE);
     }
 
     /** Full screen: the status and navigation bars away, back for a swipe from the edge. */

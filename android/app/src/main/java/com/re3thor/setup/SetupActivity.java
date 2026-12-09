@@ -300,6 +300,14 @@ public final class SetupActivity extends Activity {
                 ? "Sharper models and text; the device works about three times as hard and runs warmer."
                 : "About a third of the work of 1024×768: cooler, and steady in busy scenes.");
         menu.label(picture, () -> "PICTURE   " + (prefs.getBoolean(PREF_SHARP, false) ? "1024 × 768" : "640 × 480"));
+        Runnable flipTracker = () -> {
+            prefs.edit().putBoolean(GameActivity.PREF_TRACKER, !prefs.getBoolean(GameActivity.PREF_TRACKER, true)).apply();
+            menu.refresh();
+        };
+        TextView tracker = menu.add("", flipTracker, flipTracker, () -> prefs.getBoolean(GameActivity.PREF_TRACKER, true)
+                ? "The map, your condition and your items on the bottom screen."
+                : "The bottom screen stays black. The tracker still keeps the rooms you explore.");
+        menu.label(tracker, () -> "TRACKER   " + (prefs.getBoolean(GameActivity.PREF_TRACKER, true) ? "ON" : "OFF"));
         TextView again = menu.add("SET UP AGAIN", () -> {
             startActivity(new Intent(this, SetupActivity.class).putExtra(EXTRA_SETUP, true));
             finish();
@@ -310,6 +318,7 @@ public final class SetupActivity extends Activity {
         LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(-2, -2);
         gap.topMargin = (int) (8 * dp);
         col.addView(picture, gap);
+        col.addView(tracker);
         col.addView(again);
 
         TextView help = text(13, PALE);

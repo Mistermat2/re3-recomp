@@ -56,7 +56,8 @@ files and recompiles your own ResidentEvil3.exe and RE3_MERCE.exe on the device,
 - A start screen: Resident Evil 3 or The Mercenaries, and the picture size: 640x480 (the
   default: about a third of the work of 1024x768, so the Thor runs cooler and holds 30 fps in
   busy scenes) or 1024x768 (sharper models and text). It is the game's own setting in
-  `bio3.ini`, written before each start.
+  `bio3.ini`, written before each start. TRACKER OFF on the start screen leaves the bottom
+  screen black; the tracker still keeps the rooms you explore, for when it is back on.
 - Setup on the device from your own GOG folder: no PC tools needed.
 - Soft reset: hold Select + Start for 2 s.
 
