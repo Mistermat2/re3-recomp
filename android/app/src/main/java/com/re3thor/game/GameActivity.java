@@ -22,8 +22,8 @@ import org.libsdl.app.SDLActivity;
 /** Runs the lifted game (libmain.so) on SDL2. The game files are the user's own GOG copy,
  *  copied to this app's external files folder. The tracker goes on the Thor's bottom screen. */
 public class GameActivity extends SDLActivity {
-    /** How long Select + Start are held for a soft reset. */
-    private static final long RESET_HOLD_MS = 2000;
+    /** How long Select + Start are held to bring up the leave panel. */
+    private static final long LEAVE_HOLD_MS = 1000;
     /** How long the window gets to draw its first frame, and how many restarts that may take. */
     private static final long FIRST_FRAME_MS = 5000;
     private static final int FIRST_FRAME_TRIES = 2;
@@ -37,24 +37,30 @@ public class GameActivity extends SDLActivity {
     private android.view.View miniMap;
     private TouchPad touch;
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private final Runnable reset = this::softReset;
+    private final Runnable holdLeave = this::askLeave;
     private final Runnable drawCheck = this::checkDrawn;
     private final Window.OnFrameMetricsAvailableListener frames = (w, metrics, dropped) -> ui.post(this::firstFrame);
-    private boolean selectDown, startDown, resetArmed, drewFrame, started;
+    private boolean selectDown, startDown, leaveArmed, drewFrame, started;
 
-    /** Watches for Select + Start held together (the game still gets every key). */
+    /** Watches for Select + Start held together (the game still gets every key), and Back. */
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
         if (touch != null && fromController(e.getSource())) touch.controllerUsed();
         int k = e.getKeyCode();
+        // Back (the device's key or gesture, never the controller's B): ask whether to leave.
+        // Taken when it is let go, so the panel doesn't see the same press.
+        if (k == KeyEvent.KEYCODE_BACK) {
+            if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) askLeave();
+            return true;
+        }
         if (k == KeyEvent.KEYCODE_BUTTON_SELECT || k == KeyEvent.KEYCODE_BUTTON_START) {
             boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
             if (k == KeyEvent.KEYCODE_BUTTON_SELECT) selectDown = down; else startDown = down;
             if (selectDown && startDown) {
-                if (!resetArmed) { resetArmed = true; ui.postDelayed(reset, RESET_HOLD_MS); }
-            } else if (resetArmed) {
-                resetArmed = false;
-                ui.removeCallbacks(reset);
+                if (!leaveArmed) { leaveArmed = true; ui.postDelayed(holdLeave, LEAVE_HOLD_MS); }
+            } else if (leaveArmed) {
+                leaveArmed = false;
+                ui.removeCallbacks(holdLeave);
             }
         }
         return super.dispatchKeyEvent(e);
@@ -89,17 +95,6 @@ public class GameActivity extends SDLActivity {
         };
     }
 
-    /**
-     * Soft reset: back to the title screen without dying. The game has no way back of its own
-     * short of a game over, so the app starts again: the tracker stores its map (closing it
-     * saves), a small activity in another process is started to relaunch the game, and this
-     * process ends. Saves are untouched.
-     */
-    private void softReset() {
-        resetArmed = false;
-        Log.i("re3", "soft reset");
-        restart(0);
-    }
 
     private void restart(int tries) {
         closeHud();
@@ -111,11 +106,34 @@ public class GameActivity extends SDLActivity {
         Process.killProcess(Process.myPid());
     }
 
+    private LeaveDialog leaveDialog;
+
+    /** The leave panel: Back, or Select + Start held. The panel takes the keys from here on, so
+     *  the held pair is forgotten (their releases still reach the game, through the panel). */
+    private void askLeave() {
+        leaveArmed = selectDown = startDown = false;
+        if (!drewFrame || (leaveDialog != null && leaveDialog.isShowing())) return;
+        leaveDialog = new LeaveDialog(this, this::leave);
+        leaveDialog.show();
+    }
+
+    /** Back to the app's menu (the start screen, or the Collection's): the game's process ends,
+     *  and RestartActivity opens the menu once it is gone. */
+    private void leave() {
+        Log.i("re3", "back to the menu");
+        closeHud();
+        startActivity(new Intent(this, RestartActivity.class)
+                .putExtra(RestartActivity.EXTRA_PID, Process.myPid())
+                .putExtra(RestartActivity.EXTRA_MENU, true)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        Process.killProcess(Process.myPid());
+    }
+
     /**
      * Now and then the window's first frame fails to draw (the graphics driver can't map its
      * buffer); Android then keeps the game's picture hidden for as long as the app runs: a black
      * top screen with the game going on behind it. Nothing brings that window back, so the app
-     * starts again, as for a soft reset: at this point the game is still at its opening.
+     * starts again: at this point the game is still at its opening.
      */
     private void checkDrawn() {
         if (drewFrame) return;

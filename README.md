@@ -62,8 +62,11 @@ files and recompiles your own ResidentEvil3.exe and RE3_MERCE.exe on the device,
   game's top-left corner, while you are in play (not over the game's own map or menus). A
   tap makes it bigger, another smaller again. MINI MAP in OPTIONS: AUTO (the default) shows
   it when there is no second screen, ON always (also with the bottom screen), OFF never.
+- Leaving the game: hold Select + Start for 1 s (or press the device's Back key). The game
+  pauses and asks: BACK TO THE MENU returns to the start screen (in the Collection, its
+  menu) without closing the app; KEEP PLAYING (or B) carries on. A movie paused this way
+  keeps its sound in step.
 - Setup on the device from your own GOG folder: no PC tools needed.
-- Soft reset: hold Select + Start for 2 s.
 - Touch controls for a device without a controller: a stick and ACTION, RUN, AIM, AIM FIRE
   (aims, then fires while held), MAP (also skips a movie) and ITEMS. TOUCH in OPTIONS:
   AUTO (the default) shows them while no controller is connected (a touch brings

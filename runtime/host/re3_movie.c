@@ -29,6 +29,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <SDL2/SDL.h>
 #include "win32hle.h"
 #include "ddraw_int.h"
 
@@ -78,10 +79,31 @@ static int obj_find(uint32_t obj) {
 }
 static movie *M(uint32_t obj) { int i = obj_find(obj); return i >= 0 ? g_obj[i].m : NULL; }
 
-static double now_s(void) {
+static double host_s(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + ts.tv_nsec / 1e9;
+}
+/* Time the app spends paused (Android: Home, or the Back panel) is left off the movie clock:
+ * SDL pauses the sound device then, so the picture has to wait for it too, or the two come
+ * back apart by as long as the pause lasted. SDL sends these events from the game's thread,
+ * as it stops and as it carries on. */
+static volatile double g_paused_total, g_paused_at = -1;
+static int pause_watch(void *user, SDL_Event *e) {
+    (void)user;
+    if (e->type == SDL_APP_DIDENTERBACKGROUND) {
+        if (g_paused_at < 0) g_paused_at = host_s();
+    } else if (e->type == SDL_APP_WILLENTERFOREGROUND) {
+        if (g_paused_at >= 0) g_paused_total += host_s() - g_paused_at;
+        g_paused_at = -1;
+    }
+    return 1;
+}
+static double now_s(void) {
+    static int watching;
+    if (!watching) { watching = 1; SDL_AddEventWatch(pause_watch, NULL); }
+    double t = host_s(), at = g_paused_at;
+    return t - g_paused_total - (at >= 0 ? t - at : 0);
 }
 static double stream_time(const movie *m) {
     return m->state == STREAMSTATE_RUN ? m->base + (now_s() - m->started) : m->base;
