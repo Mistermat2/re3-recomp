@@ -37,8 +37,8 @@ android {
         buildConfigField("boolean", "ON_DEVICE", onDevice.toString())
         minSdk = 30
         targetSdk = 36
-        versionCode = 10103                    // major * 10000 + minor * 100 + patch
-        versionName = "1.1.3"
+        versionCode = 10104                    // major * 10000 + minor * 100 + patch
+        versionName = "1.1.4"
         ndk { abiFilters += listOf("arm64-v8a") }
         // A collection app (several games in one) builds this game with its own subfolder.
         buildConfigField("String", "GAME_SUBDIR", "\"\"")
