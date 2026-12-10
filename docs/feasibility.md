@@ -112,6 +112,16 @@ The sdkmanager listing for NDK/CMake came back empty; check again before asking.
   the game's 30 fps cap holds. `HLE_D3DFPS=1` also prints the time spent remaking textures and drawing.
   The build now also recompiles runtime files when a runtime header changes (a struct that changed
   shape in one object but not another drew a black screen).
+- Fire and explosions still dropped to 23-25 fps. They draw few triangles but many pixels:
+  1.2-3.6 million a frame (4-12 full-screen layers of 640x480), nearly all screen-space quads
+  with no perspective, the texture times the colour, filtered, no depth, drawn as they are or
+  blended SRCALPHA/INVSRCALPHA. `patches/pcrecomp-0007` draws such rows in a loop made for each
+  filter and blend (no per-pixel state checks), and the commonest ones in 0..255 integers (two
+  channels to a 64-bit multiply) instead of floats. A full-screen layer on the Thor's fast cores:
+  opaque filtered 10.5 to 2.0 ns a pixel, blended filtered 15.0 to 3.9. Opaque layers come out
+  identical; blended ones differ by at most one step in a channel. The same alley scene drew in
+  11.3 ms before and 5.9 ms after. `HLE_D3DINT=0` turns the integer rows off (to compare), and
+  `HLE_D3DFPS=1` now also lists the six commonest kinds of pixel in each scene.
 - Attract demo never went back to the title: when the demo ends the game kills its task
   (0x4135E0: set the stop flag, signal the task's event, then spin at 0x41362B until the task's
   thread clears its handle). win32hle runs one guest thread at a time, and the spin made no call

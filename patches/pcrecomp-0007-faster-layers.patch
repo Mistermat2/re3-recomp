@@ -1,0 +1,381 @@
+diff --git a/runtime/win32hle/d3d.c b/runtime/win32hle/d3d.c
+index 3d90bf3..45a64fc 100644
+--- a/runtime/win32hle/d3d.c
++++ b/runtime/win32hle/d3d.c
+@@ -500,6 +500,24 @@ static void dv_EndScene(void) {
+                     top[0], slow ? 100.0 * (double)g_prof_px_slow[top[0]] / (double)slow : 0,
+                     top[1], slow ? 100.0 * (double)g_prof_px_slow[top[1]] / (double)slow : 0,
+                     top[2], slow ? 100.0 * (double)g_prof_px_slow[top[2]] / (double)slow : 0);
++            {                                            /* the kinds of drawing the pixels went to, most first */
++                extern uint32_t g_prof_kind_key[64];
++                extern unsigned long long g_prof_kind_px[64];
++                for (int n = 0; n < 6; n++) {
++                    int best = -1;
++                    for (int i = 0; i < 64; i++)
++                        if (g_prof_kind_key[i] && (best < 0 || g_prof_kind_px[i] > g_prof_kind_px[best])) best = i;
++                    if (best < 0 || !g_prof_kind_px[best]) break;
++                    uint32_t k = g_prof_kind_key[best];
++                    fprintf(stderr, "[d3d]   %8.0f px: blend %u/%u tex %u bilinear %u wrap %u%u z %u colorop %u alphaop %u atest %u fog %u key %u spec %u affine %u\n",
++                            (double)g_prof_kind_px[best] / frames, (k >> 4) & 15, k & 15, (k >> 8) & 1, (k >> 9) & 1, (k >> 10) & 1,
++                            (k >> 11) & 1, (k >> 12) & 1, (k >> 13) & 15, (k >> 17) & 15, (k >> 21) & 1, (k >> 22) & 1, (k >> 23) & 1,
++                            (k >> 24) & 1, (k >> 25) & 1);
++                    g_prof_kind_px[best] = 0;
++                }
++                memset(g_prof_kind_key, 0, sizeof g_prof_kind_key);
++                memset(g_prof_kind_px, 0, sizeof g_prof_kind_px);
++            }
+             g_prof_px_fast = 0;
+             memset(g_prof_px_slow, 0, sizeof g_prof_px_slow);
+             g_prof_tex_ms = g_prof_flush_ms = 0, g_prof_tex_n = g_prof_flush_n = 0;
+diff --git a/runtime/win32hle/d3d_raster.c b/runtime/win32hle/d3d_raster.c
+index b6811fa..2831003 100644
+--- a/runtime/win32hle/d3d_raster.c
++++ b/runtime/win32hle/d3d_raster.c
+@@ -289,6 +289,28 @@ static inline float edge(float ax, float ay, float bx, float by, float px, float
+ enum { WHY_TARGET = 1 };
+ typedef struct { int ok, why, tex_col, tex_alpha, need_alpha, need_t; float tf[4]; } fast_t;
+ unsigned long long g_prof_px_fast, g_prof_px_slow[64];
++/* HLE_D3DFPS's tally of pixels by the kind of drawing (d3d_prof_kind_key): which states the
++ * frame's time goes to. A small open-addressed table; a key that finds no room is dropped. */
++uint32_t g_prof_kind_key[64];
++unsigned long long g_prof_kind_px[64];
++int g_prof_kinds = -1;
++static uint32_t kind_key(const rstate_t *st, int affine) {
++    return 1u << 31 | (st->blend ? (uint32_t)(st->srcblend & 15) << 4 | (uint32_t)(st->dstblend & 15) : 0) |
++           (uint32_t)(st->tex != NULL) << 8 | (uint32_t)(st->bilinear != 0) << 9 | (uint32_t)(st->wrap_u != 0) << 10 |
++           (uint32_t)(st->wrap_v != 0) << 11 | (uint32_t)(st->zenable != 0) << 12 | (uint32_t)(st->colorop & 15) << 13 |
++           (uint32_t)(st->alphaop & 15) << 17 | (uint32_t)(st->alphatest != 0) << 21 | (uint32_t)(st->fog != 0) << 22 |
++           (uint32_t)(st->colorkey != 0) << 23 | (uint32_t)(st->specular != 0) << 24 | (uint32_t)(affine != 0) << 25;
++}
++static void kind_count(const rstate_t *st, int affine, unsigned long long n) {
++    if (g_prof_kinds < 0) g_prof_kinds = getenv("HLE_D3DFPS") != NULL;
++    if (!g_prof_kinds || !n) return;
++    uint32_t k = kind_key(st, affine), h = (k * 2654435761u) >> 26;
++    for (int i = 0; i < 64; i++, h = (h + 1) & 63) {
++        uint32_t cur = __atomic_load_n(&g_prof_kind_key[h], __ATOMIC_RELAXED);
++        if (!cur && __atomic_compare_exchange_n(&g_prof_kind_key[h], &cur, k, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) cur = k;
++        if (cur == k) { __atomic_fetch_add(&g_prof_kind_px[h], n, __ATOMIC_RELAXED); return; }
++    }
++}
+ 
+ static void fast_of(const rstate_t *st, fast_t *f) {
+     memset(f, 0, sizeof *f);
+@@ -432,6 +454,275 @@ static inline void fast_pixel(const rstate_t *st, const fast_t *f, int x, int y,
+     if (zp) *zp = (uint16_t)z;
+ }
+ 
++/* ---- the fast path's row loop ----
++ * fast_pixel's row, made once for each filter, blend and perspective so the choices are not
++ * made again at every pixel: the attributes stepped by the same additions as the general loop,
++ * a texture whose size is a power of two wrapped with a mask instead of a divide (the same texel),
++ * and the usual blends (SRCALPHA/INVSRCALPHA, ONE/ONE) written out with factor()'s values. Every
++ * pixel comes out as fast_pixel makes it. Full-screen layers (backgrounds, fire, smoke, flashes)
++ * cost the most, and they come this way. */
++enum { BL_NONE, BL_ALPHA, BL_ADD, BL_OTHER };
++typedef struct { int wmask, hmask; } wrapm_t;                /* size - 1 for a power of two, else -1 */
++static inline int wrap_ax(int i, int n, int mask, int wrap) {
++    if (wrap) {
++        if (mask >= 0) return i & mask;                      /* = (i % n + n) % n for a power of two */
++        i %= n;
++        return i < 0 ? i + n : i;
++    }
++    return i < 0 ? 0 : i >= n ? n - 1 : i;
++}
++static inline __attribute__((always_inline)) uint32_t row_texel(const rstate_t *st, const wrapm_t *m, float u, float v, int *keyed, const int BIL) {
++    const surf_t *t = st->tex;
++    int w = t->w, h = t->h;
++    const uint32_t *px = t->argb;
++    const uint8_t *kk = t->keyed;
++    if (!BIL) {
++        int ix = wrap_ax((int)floorf(u * (float)w), w, m->wmask, st->wrap_u), iy = wrap_ax((int)floorf(v * (float)h), h, m->hmask, st->wrap_v);
++        size_t i = (size_t)iy * (size_t)w + (size_t)ix;
++        *keyed = kk[i];
++        return px[i];
++    }
++    float x = u * (float)w - 0.5f, y = v * (float)h - 0.5f;
++    int x0 = (int)floorf(x), y0 = (int)floorf(y);
++    int fx = (int)((x - (float)x0) * 256.f), fy = (int)((y - (float)y0) * 256.f);
++    int xa = wrap_ax(x0, w, m->wmask, st->wrap_u), xb = wrap_ax(x0 + 1, w, m->wmask, st->wrap_u);
++    int ya = wrap_ax(y0, h, m->hmask, st->wrap_v), yb = wrap_ax(y0 + 1, h, m->hmask, st->wrap_v);
++    size_t id[4] = { (size_t)ya * (size_t)w + (size_t)xa, (size_t)ya * (size_t)w + (size_t)xb,
++                     (size_t)yb * (size_t)w + (size_t)xa, (size_t)yb * (size_t)w + (size_t)xb };
++    uint32_t wgt[4] = { (uint32_t)((256 - fx) * (256 - fy)), (uint32_t)(fx * (256 - fy)), (uint32_t)((256 - fx) * fy), (uint32_t)(fx * fy) };
++    uint32_t r = 0, g = 0, b = 0, a = 0, kw = 0;
++    for (int k = 0; k < 4; k++) {
++        if (kk[id[k]] && st->colorkey) { kw += wgt[k]; continue; }   /* transparent black */
++        uint32_t c = px[id[k]], q = wgt[k];
++        r += ((c >> 16) & 0xFF) * q, g += ((c >> 8) & 0xFF) * q, b += (c & 0xFF) * q, a += (c >> 24) * q;
++    }
++    *keyed = kw > 32768;
++    return ((a + 32768) >> 16) << 24 | ((r + 32768) >> 16) << 16 | ((g + 32768) >> 16) << 8 | ((b + 32768) >> 16);
++}
++/* fast_pixel, with the texel from row_texel and the blend chosen by BLEND. */
++static inline __attribute__((always_inline)) void row_pixel(const rstate_t *st, const fast_t *f, const wrapm_t *m, uint32_t *tp, uint16_t *zp,
++                                                           float z, const float *att, const int BIL, const int BLEND) {
++    if (zp) {
++        float zv = z < 0 ? 0 : z > 1 ? 1 : z;
++        uint16_t zi = (uint16_t)(zv * 65535.f);
++        if (!cmp(st->zfunc, (float)zi, (float)*zp)) return;
++        if (!st->zwrite) zp = NULL;
++        else z = (float)zi;
++    }
++    float dif[4] = { att[0] * 255.f, att[1] * 255.f, att[2] * 255.f, att[3] * 255.f }, tex[4] = { 255.f, 255.f, 255.f, 255.f }, col[4];
++    if (f->need_t) {
++        int keyed;
++        uint32_t c = row_texel(st, m, att[8], att[9], &keyed, BIL);
++        if (keyed && st->colorkey) return;
++        tex[0] = (float)((c >> 16) & 0xFF), tex[1] = (float)((c >> 8) & 0xFF), tex[2] = (float)(c & 0xFF), tex[3] = (float)(c >> 24);
++    }
++    float a1[4], a2[4];
++    if (f->tex_col) {
++        if (st->colorop == 2 && !(st->colorarg1 & 0x30)) {
++            const float *s = (st->colorarg1 & 0xF) == 2 ? tex : (st->colorarg1 & 0xF) == 3 ? f->tf : dif;
++            col[0] = s[0], col[1] = s[1], col[2] = s[2];
++        } else if (st->colorop == 4 && !((st->colorarg1 | st->colorarg2) & 0x30)) {
++            const float *s = (st->colorarg1 & 0xF) == 2 ? tex : (st->colorarg1 & 0xF) == 3 ? f->tf : dif;
++            const float *u = (st->colorarg2 & 0xF) == 2 ? tex : (st->colorarg2 & 0xF) == 3 ? f->tf : dif;
++            for (int i = 0; i < 3; i++) col[i] = s[i] * u[i] * (1 / 255.f);
++        } else {
++            fast_arg(st->colorarg1, tex, dif, f->tf, a1);
++            fast_arg(st->colorarg2, tex, dif, f->tf, a2);
++            for (int i = 0; i < 3; i++) col[i] = fast_op(st->colorop, a1[i], a2[i]);
++        }
++    } else {
++        col[0] = dif[0], col[1] = dif[1], col[2] = dif[2];
++    }
++    if (!f->need_alpha) {
++        col[3] = 0;
++    } else if (f->tex_alpha) {
++        fast_arg(st->alphaarg1, tex, dif, f->tf, a1);
++        fast_arg(st->alphaarg2, tex, dif, f->tf, a2);
++        col[3] = fast_op(st->alphaop, a1[3], a2[3]);
++    } else {
++        col[3] = dif[3];
++    }
++    if (st->alphatest && !cmp(st->alphafunc, col[3], st->alpharef)) return;
++    if (st->specular) for (int i = 0; i < 3; i++) { col[i] += att[4 + i] * 255.f; if (col[i] > 255.f) col[i] = 255.f; }
++    if (st->fog) {
++        float g = att[7] < 0 ? 0 : att[7] > 1 ? 1 : att[7];
++        col[0] = col[0] * g + st->fog_r * 255.f * (1 - g);
++        col[1] = col[1] * g + st->fog_g * 255.f * (1 - g);
++        col[2] = col[2] * g + st->fog_b * 255.f * (1 - g);
++    }
++    if (BLEND != BL_NONE) {
++        uint32_t dv = *tp;
++        float s[4] = { col[0] * (1 / 255.f), col[1] * (1 / 255.f), col[2] * (1 / 255.f), col[3] * (1 / 255.f) };
++        float d[4] = { (float)((dv >> 16) & 0xFF) * (1 / 255.f), (float)((dv >> 8) & 0xFF) * (1 / 255.f), (float)(dv & 0xFF) * (1 / 255.f), 1.f };
++        float sf[4], df[4];
++        if (BLEND == BL_ALPHA) {                             /* factor(SRCALPHA), factor(INVSRCALPHA) */
++            float sa = s[3], ia = 1 - sa;
++            for (int i = 0; i < 4; i++) sf[i] = sa, df[i] = ia;
++        } else if (BLEND == BL_ADD) {                        /* factor(ONE) twice */
++            for (int i = 0; i < 4; i++) sf[i] = 1, df[i] = 1;
++        } else {
++            factor(st->srcblend, s, d, sf);
++            factor(st->dstblend, s, d, df);
++            if (st->srcblend == 12) for (int i = 0; i < 4; i++) df[i] = 1 - s[3];
++            if (st->srcblend == 13) for (int i = 0; i < 4; i++) df[i] = s[3];
++        }
++        for (int i = 0; i < 3; i++) col[i] = (s[i] * sf[i] + d[i] * df[i]) * 255.f;
++    }
++    uint32_t v = 0;
++    for (int i = 0; i < 3; i++) {
++        float c = col[i] < 0 ? 0 : col[i] > 255.f ? 255.f : col[i];
++        v |= (uint32_t)(c + 0.5f) << (16 - 8 * i);
++    }
++    *tp = v;
++    if (zp) *zp = (uint16_t)z;
++}
++/* One row, sx0..sx1, as the general loop draws it with fast_pixel. */
++typedef struct {
++    float w0, w1, w2, e0dx, e1dx, e2dx, bias[3], q, qdx, az, bz, cz;
++    float av[10], adx[10];
++    int use[10], nuse;
++} rowv_t;
++static inline __attribute__((always_inline)) void row_run(const rstate_t *st, const fast_t *f, const wrapm_t *m, int y, int sx0, int sx1,
++                                                         rowv_t *r, const int BIL, const int BLEND, const int AFFINE) {
++    uint32_t *tp = (uint32_t *)(st->target->px + (size_t)y * (size_t)st->target->pitch);
++    uint16_t *zrow = st->zbuf && st->zenable ? (uint16_t *)(st->zbuf->px + (size_t)y * (size_t)st->zbuf->pitch) : NULL;
++    float w0 = r->w0, w1 = r->w1, w2 = r->w2, q = r->q;
++    float av[10], out[12] = { 0 };
++    const int nuse = r->nuse;
++    for (int n = 0; n < nuse; n++) av[r->use[n]] = r->av[r->use[n]];
++    for (int x = sx0; x < sx1; x++) {
++        if (w0 + r->bias[0] >= 0 && w1 + r->bias[1] >= 0 && w2 + r->bias[2] >= 0) {
++            const float *at = av;
++            if (!AFFINE) {
++                float rq = q != 0 ? 1.0f / q : 0;
++                for (int n = 0; n < nuse; n++) out[r->use[n]] = av[r->use[n]] * rq;
++                at = out;
++            }
++            float z = zrow ? w0 * r->az + w1 * r->bz + w2 * r->cz : 0;
++            row_pixel(st, f, m, tp + x, zrow ? zrow + x : NULL, z, at, BIL, BLEND);
++        }
++        w0 += r->e0dx, w1 += r->e1dx, w2 += r->e2dx, q += r->qdx;
++        for (int n = 0; n < nuse; n++) av[r->use[n]] += r->adx[r->use[n]];
++    }
++}
++#define ROW_CASE(bil, blend, aff) case (bil) * 8 + (blend) * 2 + (aff): row_run(st, f, m, y, sx0, sx1, r, bil, blend, aff); break;
++static void fast_row(const rstate_t *st, const fast_t *f, const wrapm_t *m, int y, int sx0, int sx1, rowv_t *r, int affine) {
++    int blend = !st->blend ? BL_NONE : st->srcblend == 5 && st->dstblend == 6 ? BL_ALPHA
++              : st->srcblend == 2 && st->dstblend == 2 ? BL_ADD : BL_OTHER;
++    switch ((st->tex && st->bilinear) * 8 + blend * 2 + (affine != 0)) {
++    ROW_CASE(0, BL_NONE, 0) ROW_CASE(0, BL_NONE, 1) ROW_CASE(0, BL_ALPHA, 0) ROW_CASE(0, BL_ALPHA, 1)
++    ROW_CASE(0, BL_ADD, 0) ROW_CASE(0, BL_ADD, 1) ROW_CASE(0, BL_OTHER, 0) ROW_CASE(0, BL_OTHER, 1)
++    ROW_CASE(1, BL_NONE, 0) ROW_CASE(1, BL_NONE, 1) ROW_CASE(1, BL_ALPHA, 0) ROW_CASE(1, BL_ALPHA, 1)
++    ROW_CASE(1, BL_ADD, 0) ROW_CASE(1, BL_ADD, 1) ROW_CASE(1, BL_OTHER, 0) ROW_CASE(1, BL_OTHER, 1)
++    }
++}
++#undef ROW_CASE
++
++/* ---- the integer row ----
++ * The layer most of a frame is made of, in 0..255 integers instead of floats: a triangle with
++ * no perspective (a screen-space quad: the background, fire, smoke, flashes), its texture times
++ * its colour (MODULATE, or either one alone), no colour key, depth, fog, specular or alpha test,
++ * drawn as it is or blended SRCALPHA/INVSRCALPHA or ONE/ONE. The colour is stepped in 16.16
++ * fixed point; the texture position as the general loop steps it (the same texels, the same
++ * weights). A channel comes out within two steps of rounding of fast_pixel's. Anything else goes
++ * by fast_row. */
++typedef struct { int ok, cm, am; } ik_t;                    /* cm, am: 0 texture, 1 texture x diffuse, 2 diffuse */
++static int ik_mode(int op, int a1, int a2) {
++    if ((a1 | a2) & 0x30) return -1;
++    int x = a1 & 0xF, y = a2 & 0xF;
++    if (op == 1) return 2;                                   /* DISABLE: the diffuse (stage 0's current) */
++    if (op == 2) return x == 2 ? 0 : x <= 1 ? 2 : -1;        /* SELECTARG1 */
++    if (op == 3) return y == 2 ? 0 : y <= 1 ? 2 : -1;        /* SELECTARG2 */
++    if (op == 4) return (x == 2 && y <= 1) || (y == 2 && x <= 1) ? 1 : -1;   /* MODULATE texture, diffuse */
++    return -1;
++}
++static void ik_of(const rstate_t *st, const fast_t *f, int affine, ik_t *k) {
++    k->ok = 0;
++    if (!f->ok || !affine || !st->tex || st->colorkey || (st->zbuf && st->zenable) || st->fog || st->specular || st->alphatest) return;
++    if (st->blend && !((st->srcblend == 5 && st->dstblend == 6) || (st->srcblend == 2 && st->dstblend == 2))) return;
++    k->cm = ik_mode(st->colorop, st->colorarg1, st->colorarg2);
++    k->am = ik_mode(st->alphaop, st->alphaarg1, st->alphaarg2);
++    if (k->cm < 0 || (st->blend && st->srcblend == 5 && k->am < 0)) return;
++    k->ok = 1;
++}
++static inline uint32_t div255(uint32_t x) { return (x + 128 + ((x + 128) >> 8)) >> 8; }   /* x / 255 rounded, x <= 65535 */
++/* t * d / 255 in 8.8, d an 8.8 colour (0..65280) */
++static inline uint32_t mod88(uint32_t t, uint32_t d) { return (t * d * 257u + 32768u) >> 16; }
++static inline int fix16(float v) { return (int)lrintf(v * 65536.f); }
++static inline uint64_t lane_rb(uint32_t p) { return (uint64_t)(p & 0xFF0000u) << 16 | (p & 0xFFu); }          /* red at bit 32, blue at 0 */
++static inline uint64_t lane_ag(uint32_t p) { return (uint64_t)(p & 0xFF000000u) << 8 | ((p >> 8) & 0xFFu); }  /* alpha at 32, green at 0 */
++static inline uint32_t c88(int v) { v >>= 8; return v < 0 ? 0 : v > 65280 ? 65280u : (uint32_t)v; }   /* 16.16 of 0..255 to 8.8, clamped */
++static inline __attribute__((always_inline)) void irow_run(const rstate_t *st, const wrapm_t *m, const ik_t *k, int y, int sx0, int sx1,
++                                                          const rowv_t *r, const int BIL, const int BLEND) {
++    uint32_t *tp = (uint32_t *)(st->target->px + (size_t)y * (size_t)st->target->pitch);
++    const surf_t *t = st->tex;
++    const int w = t->w, h = t->h, wu = st->wrap_u, wv = st->wrap_v;
++    const float fw = (float)w, fh = (float)h;
++    const uint32_t *px = t->argb;
++    int R = fix16(r->av[0] * 255.f), G = fix16(r->av[1] * 255.f), B = fix16(r->av[2] * 255.f), A = fix16(r->av[3] * 255.f);
++    const int dR = fix16(r->adx[0] * 255.f), dG = fix16(r->adx[1] * 255.f), dB = fix16(r->adx[2] * 255.f), dA = fix16(r->adx[3] * 255.f);
++    /* the texture position stepped as the general loop steps it, so the texel and its weights are fast_texel's */
++    float u = r->av[8], v = r->av[9];
++    const float du = r->adx[8], dv = r->adx[9];
++    float w0 = r->w0, w1 = r->w1, w2 = r->w2;
++    const int cm = k->cm, am = k->am;
++    for (int x = sx0; x < sx1; x++) {
++        if (w0 + r->bias[0] >= 0 && w1 + r->bias[1] >= 0 && w2 + r->bias[2] >= 0) {
++            uint32_t c;
++            if (!BIL) {
++                int ix = wrap_ax((int)floorf(u * fw), w, m->wmask, wu), iy = wrap_ax((int)floorf(v * fh), h, m->hmask, wv);
++                c = px[(size_t)iy * (size_t)w + (size_t)ix];
++            } else {
++                float fxx = u * fw - 0.5f, fyy = v * fh - 0.5f;
++                int x0 = (int)floorf(fxx), y0 = (int)floorf(fyy);
++                int fx = (int)((fxx - (float)x0) * 256.f), fy = (int)((fyy - (float)y0) * 256.f);
++                int xa = wrap_ax(x0, w, m->wmask, wu), xb = wrap_ax(x0 + 1, w, m->wmask, wu);
++                size_t rowa = (size_t)wrap_ax(y0, h, m->hmask, wv) * (size_t)w, rowb = (size_t)wrap_ax(y0 + 1, h, m->hmask, wv) * (size_t)w;
++                uint32_t p0 = px[rowa + (size_t)xa], p1 = px[rowa + (size_t)xb], p2 = px[rowb + (size_t)xa], p3 = px[rowb + (size_t)xb];
++                uint32_t q0 = (uint32_t)((256 - fx) * (256 - fy)), q1 = (uint32_t)(fx * (256 - fy)), q2 = (uint32_t)((256 - fx) * fy), q3 = (uint32_t)(fx * fy);
++                /* two channels at a time, 32 bits apart in a 64-bit word (red and blue, alpha and green):
++                 * the same sums and rounding as fast_texel's, each below 2^24 */
++                uint64_t rb = lane_rb(p0) * q0 + lane_rb(p1) * q1 + lane_rb(p2) * q2 + lane_rb(p3) * q3 + 0x0000800000008000ull;
++                uint64_t ag = lane_ag(p0) * q0 + lane_ag(p1) * q1 + lane_ag(p2) * q2 + lane_ag(p3) * q3 + 0x0000800000008000ull;
++                c = (uint32_t)(ag >> 48 & 0xFF) << 24 | (uint32_t)(rb >> 48 & 0xFF) << 16 | (uint32_t)(ag >> 16 & 0xFF) << 8 | (uint32_t)(rb >> 16 & 0xFF);
++            }
++            uint32_t tr = (c >> 16) & 0xFF, tg = (c >> 8) & 0xFF, tb = c & 0xFF, ta = c >> 24;
++            uint32_t cr, cg, cb;
++            if (cm == 0) cr = tr << 8, cg = tg << 8, cb = tb << 8;
++            else if (cm == 1) cr = mod88(tr, c88(R)), cg = mod88(tg, c88(G)), cb = mod88(tb, c88(B));
++            else cr = c88(R), cg = c88(G), cb = c88(B);
++            uint32_t d = tp[x], o;
++            if (BLEND == BL_NONE) {
++                o = ((cr + 128) >> 8) << 16 | ((cg + 128) >> 8) << 8 | ((cb + 128) >> 8);
++            } else if (BLEND == BL_ADD) {
++                uint32_t or_ = (cr + (((d >> 16) & 0xFF) << 8) + 128) >> 8, og = (cg + (((d >> 8) & 0xFF) << 8) + 128) >> 8, ob = (cb + ((d & 0xFF) << 8) + 128) >> 8;
++                o = (or_ > 255 ? 255 : or_) << 16 | (og > 255 ? 255 : og) << 8 | (ob > 255 ? 255 : ob);
++            } else {
++                uint32_t a = am == 0 ? ta << 8 : am == 1 ? mod88(ta, c88(A)) : c88(A);
++                a = (a + 128) >> 8;
++                uint32_t ia = 255 - a;
++                o = div255(((cr + 128) >> 8) * a + ((d >> 16) & 0xFF) * ia) << 16 | div255(((cg + 128) >> 8) * a + ((d >> 8) & 0xFF) * ia) << 8 |
++                    div255(((cb + 128) >> 8) * a + (d & 0xFF) * ia);
++            }
++            tp[x] = o;
++        }
++        w0 += r->e0dx, w1 += r->e1dx, w2 += r->e2dx;
++        u += du, v += dv, R += dR, G += dG, B += dB, A += dA;
++    }
++}
++/* The row by irow_run. */
++static void irow(const rstate_t *st, const wrapm_t *m, const ik_t *k, int y, int sx0, int sx1, const rowv_t *r) {
++    int blend = !st->blend ? BL_NONE : st->srcblend == 5 ? BL_ALPHA : BL_ADD;
++    switch ((st->bilinear != 0) * 4 + blend) {
++    case 0 + BL_NONE: irow_run(st, m, k, y, sx0, sx1, r, 0, BL_NONE); break;
++    case 0 + BL_ALPHA: irow_run(st, m, k, y, sx0, sx1, r, 0, BL_ALPHA); break;
++    case 0 + BL_ADD: irow_run(st, m, k, y, sx0, sx1, r, 0, BL_ADD); break;
++    case 4 + BL_NONE: irow_run(st, m, k, y, sx0, sx1, r, 1, BL_NONE); break;
++    case 4 + BL_ALPHA: irow_run(st, m, k, y, sx0, sx1, r, 1, BL_ALPHA); break;
++    case 4 + BL_ADD: irow_run(st, m, k, y, sx0, sx1, r, 1, BL_ADD); break;
++    }
++}
++
+ void d3d_raster_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b, const rvert_t *c) {
+     float area = edge(a->x, a->y, b->x, b->y, c->x, c->y);
+     if (area == 0 || !isfinite(area)) return;
+@@ -473,6 +764,17 @@ void d3d_raster_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b,
+     float inv = 1.0f / area;
+     fast_t fast;
+     fast_of(st, &fast);
++    wrapm_t wm = { -1, -1 };
++    if (st->tex) {
++        int tw = st->tex->w, th = st->tex->h;
++        if (tw > 0 && !(tw & (tw - 1))) wm.wmask = tw - 1;
++        if (th > 0 && !(th & (th - 1))) wm.hmask = th - 1;
++    }
++    ik_t ik;
++    static int int_rows = -1;                            /* HLE_D3DINT=0: no integer rows (to compare) */
++    if (int_rows < 0) { const char *e = getenv("HLE_D3DINT"); int_rows = !(e && *e == '0'); }
++    ik_of(st, &fast, affine, &ik);
++    if (!int_rows) ik.ok = 0;
+     unsigned long long npx = 0;
+     /* Top-left fill rule: an edge's own pixels belong to it when it is a top
+      * or a left edge; elsewhere a pixel exactly on it is skipped. */
+@@ -525,6 +827,16 @@ void d3d_raster_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b,
+             int k = use[n];
+             av[k] = b0 * att[0][k] + b1 * att[1][k] + b2 * att[2][k];
+         }
++        if (fast.ok) {                                   /* the same row, by fast_row */
++            rowv_t r;
++            r.w0 = w0, r.w1 = w1, r.w2 = w2, r.e0dx = e0dx, r.e1dx = e1dx, r.e2dx = e2dx;
++            r.bias[0] = bias[0], r.bias[1] = bias[1], r.bias[2] = bias[2];
++            r.q = q, r.qdx = qdx, r.az = az, r.bz = bz, r.cz = cz, r.nuse = nuse;
++            for (int n = 0; n < nuse; n++) r.use[n] = use[n], r.av[use[n]] = av[use[n]], r.adx[use[n]] = adx[use[n]];
++            if (ik.ok) irow(st, &wm, &ik, y, sx0, sx1, &r);
++            else fast_row(st, &fast, &wm, y, sx0, sx1, &r, affine);
++            continue;
++        }
+         for (int x = sx0; x < sx1; x++) {
+             if (w0 + bias[0] >= 0 && w1 + bias[1] >= 0 && w2 + bias[2] >= 0) {
+                 if (affine) for (int n = 0; n < nuse; n++) out[use[n]] = av[use[n]];
+@@ -542,6 +854,7 @@ void d3d_raster_triangle(const rstate_t *st, const rvert_t *a, const rvert_t *b,
+     }
+     if (fast.ok) __atomic_fetch_add(&g_prof_px_fast, npx, __ATOMIC_RELAXED);
+     else __atomic_fetch_add(&g_prof_px_slow[fast.why & 63], npx, __ATOMIC_RELAXED);
++    kind_count(st, affine, npx);
+ }
+ 
+ void d3d_raster_line(const rstate_t *st, const rvert_t *a, const rvert_t *b) {
