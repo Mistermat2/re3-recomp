@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the public APK: no game code in it. It makes the game on the phone from the user's own
 # ResidentEvil3.exe (lift with pcrecomp, compile and link with clang, about 3 minutes on the
-# AYN Thor), so it can be shared. Output: build/re3-recomp-<version>-android-arm64.apk (the version from git describe).
+# AYN Thor), so it can be shared. Output: build/re3-recomp-<version>.apk (the version from git describe).
 #
 # Needs what tools/build_android.sh needs, plus the project's .venv (capstone's Python part is
 # packed from it). Downloads the pinned Termux packages (clang, lld, Python, capstone; about
@@ -22,8 +22,10 @@ GRADLE=${GRADLE:-$(ls -d "$DEV_TOOLS"/gradle-*/bin/gradle | tail -1)}
 PY="$HERE/.venv/Scripts/python.exe"; [ -x "$PY" ] || PY="$HERE/.venv/bin/python"
 
 # the runtime (and SDL2), with pcrecomp's patches applied; no game code
-RUNTIME_ONLY=1 sh "$HERE/tools/build_android.sh"
-HERE="$HERE" PCRECOMP="$PCRECOMP" PLMPEG="$PLMPEG" TERMUX="$HERE/build/termux" \
+PCRECOMP="$PCRECOMP" RUNTIME_ONLY=1 sh "$HERE/tools/build_android.sh"
+# what is packed: the project's patched copy of pcrecomp (build/pcrecomp), as the build used
+PATCHED=$(PCRECOMP="$PCRECOMP" sh "$HERE/tools/pcrecomp.sh")
+HERE="$HERE" PCRECOMP="$PATCHED" PLMPEG="$PLMPEG" TERMUX="$HERE/build/termux" \
   NDK_TC="$(ls -d "$NDK"/toolchains/llvm/prebuilt/* | head -1)" "$PY" "$HERE/tools/pack_ondevice.py"
 if [ -n "${RE3_SIGNING:-}" ] && [ -f "$RE3_SIGNING" ]; then
   TASK=assembleRelease; OUT=release/app-release.apk
@@ -32,6 +34,6 @@ else
   TASK=assembleDebug; OUT=debug/app-debug.apk
 fi
 ( cd "$HERE/android" && JAVA_HOME="$JDK" ANDROID_HOME="$ANDROID_HOME" "$GRADLE" --no-daemon -q -Pondevice=true clean $TASK )
-APK="$HERE/build/re3-recomp-$(git -C "$HERE" describe --tags --always --dirty)-android-arm64.apk"
+APK="$HERE/build/re3-recomp-$(git -C "$HERE" describe --tags --always --dirty).apk"
 cp "$HERE/android/app/build/outputs/apk/$OUT" "$APK"
 ls -la "$APK"

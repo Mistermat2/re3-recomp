@@ -28,12 +28,8 @@ B="$HERE/build/android"
 OUT="$HERE/build/jniLibs/arm64-v8a"
 mkdir -p "$B/obj" "$OUT"
 
-# --- pcrecomp fixes RE3 needs (patches/): apply each once, stop if one no longer fits ---
-for p in "$HERE"/patches/pcrecomp-*.patch; do
-  if git -C "$PCRECOMP" apply --check -R "$p" 2>/dev/null; then continue; fi
-  git -C "$PCRECOMP" apply "$p" || { echo "patch does not apply to $PCRECOMP: $p" >&2; exit 1; }
-  echo "applied $(basename "$p")"
-done
+# --- pcrecomp with RE3's fixes (patches/), in build/pcrecomp (the checkout is left as it is) ---
+PCRECOMP=$(PCRECOMP="$PCRECOMP" sh "$HERE/tools/pcrecomp.sh")
 
 # --- SDL2 ---
 if [ ! -f "$B/sdl2/libSDL2.so" ]; then

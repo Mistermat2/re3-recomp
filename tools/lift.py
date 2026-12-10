@@ -5,6 +5,9 @@ Usage: python tools/lift.py [--merce] [game_dir] [pcrecomp_dir]
   game_dir     default: C:/Program Files/GOG Galaxy/Games/Resident Evil 3
   pcrecomp_dir default: C:/Users/<you>/dev-tools/pcrecomp
 
+pcrecomp: this project's own patched copy in build/pcrecomp, made by tools/pcrecomp.sh from the
+checkout (pcrecomp_dir); the checkout is left as it is.
+
 Writes gen/pe.json, gen/functions.json, gen/import_stubs.c and gen/c/*.c (git-ignored: the
 output is derived from the game and is never committed or shared). Run it with the project's
 venv (capstone + pefile installed): .venv/Scripts/python.exe tools/lift.py
@@ -36,6 +39,14 @@ MERCE_SEEDS = [
 ]
 
 
+def find_bash():
+    for c in (r'C:/Program Files/Git/bin/bash.exe', r'C:/Program Files/Git/usr/bin/bash.exe', 'bash', 'sh'):
+        if os.path.isabs(c) and not os.path.isfile(c):
+            continue
+        return c
+    return 'sh'
+
+
 def main():
     exe = os.path.join(GAME, 'RE3_MERCE.exe' if MERCE else 'ResidentEvil3.exe')
     seeds = MERCE_SEEDS if MERCE else SEEDS
@@ -45,17 +56,11 @@ def main():
     print(f'{exe}\n  sha1 {hashlib.sha1(data).hexdigest()}  SizeOfImage {size_of_image:#x}')
     if size_of_image != GOG_SIZE_OF_IMAGE:
         sys.exit('Not the GOG build this project supports (the Steam build is DRM-wrapped).')
-    # The pcrecomp fixes in patches/ (the lifter's loop yield among them), each applied once,
-    # as tools/build_android.sh does.
-    pdir = os.path.join(HERE, 'patches')
-    for p in sorted(f for f in os.listdir(pdir) if f.startswith('pcrecomp-') and f.endswith('.patch')):
-        path = os.path.join(pdir, p)
-        if subprocess.run(['git', '-C', PCRECOMP, 'apply', '--check', '-R', path],
-                          capture_output=True).returncode == 0:
-            continue
-        if subprocess.run(['git', '-C', PCRECOMP, 'apply', path]).returncode != 0:
-            sys.exit(f'patch does not apply to {PCRECOMP}: {path}')
-        print(f'applied {p}')
+    # pcrecomp with the fixes in patches/ (the lifter's loop yield among them), as
+    # tools/build_android.sh uses it.
+    pcrecomp = subprocess.run([find_bash(), os.path.join(HERE, 'tools', 'pcrecomp.sh')],
+                              env=dict(os.environ, PCRECOMP=PCRECOMP),
+                              check=True, capture_output=True, text=True).stdout.strip().splitlines()[-1]
     gen = os.path.join(HERE, 'gen', 'merce') if MERCE else os.path.join(HERE, 'gen')
     os.makedirs(gen, exist_ok=True)
     # The app's setup screen only accepts this exact exe (the build's libmain.so is made from it).
@@ -67,7 +72,7 @@ def main():
                     '--functions-json', os.path.join(gen, 'functions.json'),
                     '--stubs', os.path.join(gen, 'import_stubs.c')]
                    + [a for va in seeds for a in ('--seed', f'{va:x}')],
-                   cwd=PCRECOMP, check=True)
+                   cwd=pcrecomp, check=True)
 
 
 if __name__ == '__main__':
