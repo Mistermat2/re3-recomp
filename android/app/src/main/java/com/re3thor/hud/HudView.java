@@ -83,7 +83,7 @@ final class HudView extends View {
             }
             @Override public boolean onSingleTapUp(MotionEvent e) { button(e); return true; }
             @Override public boolean onDoubleTap(MotionEvent e) {
-                if (!button(e)) { big = !big; invalidate(); }
+                if (!button(e) && !(statusLayout && items)) { big = !big; invalidate(); }
                 return true;
             }
             @Override public void onLongPress(MotionEvent e) {
@@ -227,8 +227,20 @@ final class HudView extends View {
         }
         if (itemsButton.contains(x, y)) { items = !items; chooseFrom = -1; invalidate(); return true; }
         if (items && sortButton.contains(x, y)) { sortSlots(); return true; }
+        if (statusLayout && items) {
+            if (equipButton.contains(x, y)) { if (canEquip()) tapSlot(selSlot); return true; }
+            if (useButton.contains(x, y)) { if (canUse()) tapSlot(selSlot); return true; }
+            if (combineButton.contains(x, y)) {
+                if (chosenId() != 0) combineMode = !combineMode;
+                invalidate();
+                return true;
+            }
+        }
         if (items) for (int i = 0; i < cells.size(); i++)
-            if (cells.get(i).contains(x, y)) { tapSlot(i); return true; }
+            if (cells.get(i).contains(x, y)) {
+                if (statusLayout) chooseSlot(i); else tapSlot(i);
+                return true;
+            }
         if (followButton.contains(x, y)) { follow = true; invalidate(); return true; }
         return false;
     }
@@ -454,13 +466,18 @@ final class HudView extends View {
             lastRoom = state.roomId();                       // through a door: follow Jill again
             follow = true;
         }
+        if (map != null && state != null && state.inPlay() && statusLayout && items) {
+            drawStatusPage(c, w, h, u);
+            postInvalidateDelayed(33);
+            return;
+        }
 
         if (map == null) {
             centered(c, message != null ? message : "Tap to load mapdata.json", mapRect, 4.5f * u, TEXT);
         } else if (state == null || !state.inPlay()) {
             centered(c, connected ? "Waiting for gameplay…" : "Waiting for the game…", mapRect, 4.5f * u, DIM);
         } else if (items) {
-            drawInventory(c, mapRect, u);
+            drawInventory(c, mapRect, u, 0, 10 * u);              // under the corner buttons
         } else if (gameMap != null && gameMap.links.containsKey(state.roomId())) {
             drawGameMap(c, mapRect, u);
         } else {
@@ -815,21 +832,9 @@ final class HudView extends View {
 
         // Health: status pill + heartbeat line
         RectF hr = new RectF(area.left, plate.bottom + 2 * u, split - 2 * u, area.bottom);
-        int col = DIM;
-        String label = "—";
-        int status = -1;
-        if (s != null) {
-            status = s.status();     // the game's own bands: >100, >40, >20, poison, virus
-            switch (status) {
-                case GameState.FINE: col = FINE; label = "Fine"; break;
-                case GameState.CAUTION: col = CAUTION; label = "Caution"; break;
-                case GameState.CAUTION_LOW: col = CAUTION_LOW; label = "Caution"; break;
-                case GameState.POISON: col = POISON; label = "Poison"; break;
-                case GameState.VIRUS: col = POISON; label = "Virus"; break;
-                default: col = DANGER; label = "Danger";
-            }
-            if (ecg != null) col = ecgColour(status, 0);
-        }
+        int status = s == null ? -1 : s.status();
+        int col = conditionColour(status);
+        String label = conditionLabel(status);
         float pillH = Math.min(hr.height() * 0.6f, 9 * u);
         RectF pill = new RectF(hr.left, hr.centerY() - pillH / 2, hr.left + pillH * 3f, hr.centerY() + pillH / 2);
         fill.setColor(col);
@@ -842,8 +847,37 @@ final class HudView extends View {
         c.drawText(label, pill.centerX() - tw / 2, pill.centerY() + text.getTextSize() * 0.35f, text);
         drawHeartbeat(c, new RectF(pill.right + 2 * u, hr.top, hr.right, hr.bottom), status, u);
 
-        // Weapon box
-        RectF box = new RectF(split, area.top, area.right, area.bottom);
+        drawWeaponBox(c, new RectF(split, area.top, area.right, area.bottom), u, s);
+    }
+
+    /** The condition's name and colour, in the game's own bands (>100, >40, >20, poison,
+     *  virus); -1: out of play. */
+    private static String conditionLabel(int status) {
+        switch (status) {
+            case -1: return "—";
+            case GameState.FINE: return "Fine";
+            case GameState.CAUTION: case GameState.CAUTION_LOW: return "Caution";
+            case GameState.POISON: return "Poison";
+            case GameState.VIRUS: return "Virus";
+            default: return "Danger";
+        }
+    }
+
+    private int conditionColour(int status) {
+        if (status < 0) return DIM;
+        if (ecg != null) return ecgColour(status, 0);
+        switch (status) {
+            case GameState.FINE: return FINE;
+            case GameState.CAUTION: return CAUTION;
+            case GameState.CAUTION_LOW: return CAUTION_LOW;
+            case GameState.POISON: case GameState.VIRUS: return POISON;
+            default: return DANGER;
+        }
+    }
+
+    /** The weapon in hand: its name, its picture, its rounds and the spare ammo for it, and the
+     *  link to the game as a dot in the corner. s: null out of play. */
+    private void drawWeaponBox(Canvas c, RectF box, float u, GameState s) {
         fill.setColor(PANEL);
         c.drawRoundRect(box, 1.5f * u, 1.5f * u, fill);
         int[] weapon = null;
@@ -894,6 +928,242 @@ final class HudView extends View {
         }
     }
 
+    // ---------------------------------------------------------------- status page
+    // TRACKER STATUS: the bottom screen laid out as the game's status screen. Across the top
+    // Jill's face (the status screen's own, exported to items/face_jill.png), the condition with
+    // its heartbeat and the weapon in hand; then the slots; then EQUIP, USE, COMBINE and SORT for
+    // the chosen slot; at the bottom the chosen item's name (the room's when none is chosen) and
+    // MAP, which turns the page to the map (its corner button turns it back). A tap chooses a
+    // slot; with COMBINE on, the next slot tapped is combined with it (or swapped, as a drag
+    // does). Dragging one item onto another works here too.
+
+    private boolean statusLayout;
+    private int selSlot = -1;
+    private boolean combineMode;
+    private Bitmap face;
+    private final Paint facePaint = new Paint();
+    private final RectF equipButton = new RectF(), useButton = new RectF(), combineButton = new RectF();
+
+    /** Opens on the status page instead of the map (TRACKER STATUS). */
+    void setStatusLayout(boolean on) {
+        statusLayout = on;
+        items = on;
+        invalidate();
+    }
+
+    /** The face for the status page (a PNG), or null for none. */
+    void setFace(File png) {
+        face = png != null && png.isFile() ? BitmapFactory.decodeFile(png.getPath()) : null;
+        facePaint.setFilterBitmap(false);
+        invalidate();
+    }
+
+    private int chosenId() {
+        GameState s = state;
+        return s != null && selSlot >= 0 && selSlot < s.slots.length ? s.slots[selSlot][0] : 0;
+    }
+
+    private boolean canEquip() {
+        int id = chosenId();
+        return Weapons.isWeapon(id) && !(selSlot == state.equipSlot && id == state.equipId);
+    }
+
+    private boolean canUse() {
+        int id = chosenId();
+        return id >= 0x20 && id <= 0x2A;                   // the healing items, as tapSlot uses them
+    }
+
+    /** A tap on a slot: chooses it, or with COMBINE on combines the chosen item with it. */
+    private void chooseSlot(int i) {
+        if (combineMode && i != selSlot && chosenId() != 0) {
+            combineMode = false;
+            combineSlots(selSlot, i, 0);
+        } else {
+            combineMode = false;
+            selSlot = i;
+            performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
+        }
+        invalidate();
+    }
+
+    /** What the game calls an item. */
+    private static String itemName(int id) {
+        String name = NativeState.nameOf(id);
+        if (name == null || name.isEmpty()) name = Weapons.isWeapon(id) ? Weapons.name(id) : String.format("#%02X", id);
+        return name;
+    }
+
+    private void drawStatusPage(Canvas c, int w, int h, float u) {
+        GameState s = state;
+        float pad = 2.5f * u;
+        if (selSlot >= s.slots.length) { selSlot = -1; combineMode = false; }
+        if (chosenId() == 0) combineMode = false;
+        c.drawColor(ST_BG);
+
+        // the top: face, condition with its heartbeat across, the weapon in hand
+        float headH = h * 0.25f;
+        RectF fr = new RectF(pad, pad, pad + headH * 40 / 46f, pad + headH);
+        box(c, fr, u);
+        Bitmap f = face;
+        if (f != null) {
+            tmp.set(fr);
+            tmp.inset(0.8f * u, 0.8f * u);
+            c.drawBitmap(f, null, tmp, facePaint);
+        }
+        float ws = headH * 0.72f;
+        RectF wbox = new RectF(w - pad - ws * 1.25f, pad, w - pad, pad + ws);
+        box(c, wbox, u);
+        int[] weapon = s.weapon();
+        Bitmap wp = weapon == null ? null : picture(weapon[0]);
+        if (wp != null) fitPicture(c, wp, wbox, 0.8f * u);
+        text.setTypeface(ST_FONT);
+        if (weapon != null && Weapons.showsCount(weapon[0])) {    // its rounds under it, as the status screen shows them
+            String n = Integer.toString(weapon[1]);
+            int ammo = Weapons.ammoFor(weapon[0]), spare = 0;
+            if (ammo >= 0) for (int[] slot : s.slots) if (slot[0] == ammo) spare += slot[1];
+            text.setTextSize(headH * 0.17f);
+            text.setColor(ST_GREEN);
+            c.drawText(n, wbox.right - text.measureText(n), pad + headH * 0.97f, text);
+            if (ammo >= 0 && spare > 0) {
+                String sp = spare + " spare";
+                float nw = text.measureText(n);
+                text.setTextSize(headH * 0.1f);
+                text.setColor(ST_DIM);
+                c.drawText(sp, wbox.right - nw - 1.5f * u - text.measureText(sp), pad + headH * 0.97f, text);
+            }
+        }
+        fill.setColor(connected ? ST_GREEN : DANGER);              // the link to the game
+        c.drawCircle(wbox.left - 2 * u, wbox.top + 1.2f * u, 0.8f * u, fill);
+        float x = fr.right + 3 * u;
+        int status = s.status();
+        text.setTextSize(headH * 0.12f);
+        text.setColor(ST_TEXT);
+        c.drawText("CONDITION", x, pad + headH * 0.16f, text);
+        text.setColor(conditionColour(status));
+        c.drawText(conditionLabel(status).toUpperCase(java.util.Locale.ROOT), x, pad + headH * 0.34f, text);
+        drawHeartbeatLine(c, new RectF(x, pad + headH * 0.4f, wbox.left - 3 * u, pad + headH * 0.98f), status);
+
+        // the bottom: the name bar with MAP, and over it the four commands
+        float barH = 8.5f * u, gap = 1.5f * u;
+        RectF bar = new RectF(pad, h - pad - barH, w - pad, h - pad);
+        RectF buttons = new RectF(pad, bar.top - gap - barH * 0.95f, w - pad, bar.top - gap);
+        float bw = (buttons.width() - 3 * gap) / 4;
+        equipButton.set(buttons.left, buttons.top, buttons.left + bw, buttons.bottom);
+        useButton.set(equipButton.right + gap, buttons.top, equipButton.right + gap + bw, buttons.bottom);
+        combineButton.set(useButton.right + gap, buttons.top, useButton.right + gap + bw, buttons.bottom);
+        sortButton.set(combineButton.right + gap, buttons.top, buttons.right, buttons.bottom);
+        drawPageButton(c, equipButton, "EQUIP", canEquip(), false, u);
+        drawPageButton(c, useButton, "USE", canUse(), false, u);
+        drawPageButton(c, combineButton, "COMBINE", chosenId() != 0, combineMode, u);
+        drawPageButton(c, sortButton, "SORT", s.slots.length > 0, askSort, u);
+
+        // the slots between
+        RectF grid = new RectF(pad + 2 * u, pad + headH + 3 * u, w - pad - 2 * u, buttons.top - 3 * u);
+        int n = s.slots.length;
+        drawInventory(c, grid, u, n > 8 ? (n + 1) / 2 : 4, 0);
+
+        // the name bar: what is chosen (or what COMBINE waits for, or a refusal), else the room
+        itemsButton.set(bar.right - barH * 2.4f, bar.top, bar.right, bar.bottom);
+        RectF name = new RectF(bar.left, bar.top, itemsButton.left - gap, bar.bottom);
+        box(c, name, u);
+        drawPageButton(c, itemsButton, "MAP", true, false, u);
+        long now = SystemClock.uptimeMillis();
+        int id = chosenId();
+        String line;
+        int tc = ST_TEXT;
+        if (now - sortRefusedTime < REFUSED_MS) { line = sortRefusedText; tc = DANGER; }
+        else if (combineMode) { line = "Combine " + itemName(id) + " with?"; tc = ST_GREEN; }
+        else if (id != 0) line = itemName(id);
+        else { line = roomTitle(s); tc = ST_DIM; }
+        text.setTypeface(ST_FONT);
+        text.setColor(tc);
+        fitText(line, name.width() - 4 * u, name.height() * 0.5f);
+        c.drawText(line, name.left + 2 * u, name.centerY() + text.getTextSize() * 0.36f, text);
+        text.setTypeface(SANS);
+    }
+
+    private static final Typeface SANS = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL);
+    /** The status page's look: the game's status screen as a handheld shows it, black with thin
+     *  grey boxes, a blocky font, green for the condition, the heartbeat and the chosen slot. */
+    private static final Typeface ST_FONT = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD);
+    private static final int ST_BG = 0xFF000000, ST_EDGE = 0xFF6B7180, ST_EDGE_DIM = 0xFF2E323A,
+            ST_TEXT = 0xFFD6DCE8, ST_DIM = 0xFF7C8290, ST_GREEN = 0xFF4CD964, ST_BUTTON = 0xFF0C1424;
+
+    /** A thin grey box, square-cornered. */
+    private void box(Canvas c, RectF r, float u) {
+        stroke.setColor(ST_EDGE);
+        stroke.setStrokeWidth(Math.max(2f, 0.25f * u));
+        c.drawRect(r, stroke);
+    }
+
+    /** A slot on the status page: an empty square with a thin edge, the item filling it. */
+    private void slotBack(Canvas c, RectF r, boolean empty, float u) {
+        stroke.setColor(empty ? ST_EDGE_DIM : ST_EDGE);
+        stroke.setStrokeWidth(Math.max(2f, 0.25f * u));
+        c.drawRect(r, stroke);
+    }
+
+    /** A picture fitted into a box, its shape kept, `inset` in from the edge. */
+    private void fitPicture(Canvas c, Bitmap pic, RectF r, float inset) {
+        float aw = r.width() - 2 * inset, ah = r.height() - 2 * inset;
+        float k = Math.min(aw / pic.getWidth(), ah / pic.getHeight());
+        float pw = pic.getWidth() * k, ph = pic.getHeight() * k;
+        tmp.set(r.centerX() - pw / 2, r.centerY() - ph / 2, r.centerX() + pw / 2, r.centerY() + ph / 2);
+        c.drawBitmap(pic, null, tmp, picture);
+    }
+
+    /** One of the status page's commands: a boxed word; greyed when it can't act, green while it
+     *  is on (COMBINE waiting for its second item, SORT waiting for the game). */
+    private void drawPageButton(Canvas c, RectF r, String label, boolean enabled, boolean on, float u) {
+        fill.setColor(on ? 0xFF0E2A16 : ST_BUTTON);
+        c.drawRect(r, fill);
+        stroke.setColor(on ? ST_GREEN : enabled ? ST_EDGE : ST_EDGE_DIM);
+        stroke.setStrokeWidth(Math.max(2f, 0.25f * u));
+        c.drawRect(r, stroke);
+        text.setTypeface(ST_FONT);
+        text.setColor(on ? ST_GREEN : enabled ? ST_TEXT : 0xFF454A55);
+        fitText(label, r.width() - 3 * u, r.height() * 0.5f);
+        c.drawText(label, r.centerX() - text.measureText(label) / 2, r.centerY() + text.getTextSize() * 0.36f, text);
+        text.setTypeface(SANS);
+    }
+
+    /** The heartbeat as the status screen draws it, without the monitor behind it: the trail
+     *  stretched to fill `r` (see drawHeartbeat). */
+    private void drawHeartbeatLine(Canvas c, RectF r, int status) {
+        if (ecg == null || status < 0 || status > 5) return;
+        float pxX = r.width() / ECG_COLUMNS, pxY = r.height() / ECG_ROWS;
+        int cycle = ECG_END - ECG_START + 1;
+        int pen = ECG_START + (int) ((SystemClock.uptimeMillis() / ECG_FRAME_MS) % cycle);
+        int wave = 36 + status * ECG_COLUMNS * 2;
+        float thick = Math.max(pxY, 2.5f);
+        fill.setColor(ecgColour(status, 0));                 // the whole wave, faint, under the pen's trail
+        fill.setAlpha(70);
+        for (int col = 0; col < ECG_COLUMNS; col++) {
+            int y = ecg[wave + col * 2] & 0xFF, len = ecg[wave + col * 2 + 1] & 0xFF;
+            c.drawRect(r.left + col * pxX, r.top + y * pxY, r.left + (col + 1) * pxX + 0.5f,
+                    r.top + y * pxY + Math.max((len + 1) * pxY, thick), fill);
+        }
+        fill.setAlpha(255);
+        for (int i = 0; i < ECG_TRAIL; i++) {
+            int col = pen + i;
+            if (col < 0 || col >= ECG_COLUMNS) continue;
+            int y = ecg[wave + col * 2] & 0xFF, len = ecg[wave + col * 2 + 1] & 0xFF;
+            fill.setColor(ecgColour(status, ECG_TRAIL - 1 - i));
+            c.drawRect(r.left + col * pxX, r.top + y * pxY, r.left + (col + 1) * pxX + 0.5f,
+                    r.top + y * pxY + Math.max((len + 1) * pxY, thick), fill);
+        }
+    }
+
+    /** The chosen slot on the status page: a green edge (pulsing while COMBINE waits). */
+    private void chosenEdge(Canvas c, RectF cell, float u, long now) {
+        float k = combineMode ? 0.5f + 0.5f * (float) Math.sin(now / 120.0) : 1;
+        stroke.setColor(ST_GREEN);
+        stroke.setAlpha((int) (110 + 145 * k));
+        stroke.setStrokeWidth(Math.max(3f, 0.55f * u));
+        c.drawRect(cell, stroke);
+        stroke.setAlpha(255);
+    }
+
     private String roomTitle(GameState s) {
         MapData.Room r = map != null ? map.rooms.get(s.roomId()) : null;
         GameMap.Link l = gameMap != null ? gameMap.links.get(s.roomId()) : null;
@@ -909,14 +1179,17 @@ final class HudView extends View {
     // Jill's slots as the game holds them (8 at first, 10 with the side pack), read-only: the
     // item's picture, its count where the game keeps one, the equipped weapon outlined.
 
-    private void drawInventory(Canvas c, RectF area, float u) {
+    /** The slots in `area`, two rows of them (cols 0), or `cols` to a row; `topPad` keeps the
+     *  top clear (of the corner buttons). */
+    private void drawInventory(Canvas c, RectF area, float u, int cols, float topPad) {
         int[][] slots = state.slots;
         int n = slots.length;
         cells.clear();
         followAsk();
         if (n == 0) { centered(c, "No inventory", area, 4.5f * u, DIM); return; }
-        int cols = (n + 1) / 2, rows = (n + cols - 1) / cols;
-        float gap = 1.5f * u, top = area.top + 10 * u;          // under the corner buttons
+        if (cols <= 0) cols = (n + 1) / 2;
+        int rows = (n + cols - 1) / cols;
+        float gap = 1.5f * u, top = area.top + topPad;
         float cw = (area.width() - gap * (cols - 1)) / cols;
         float ch = Math.min((area.bottom - top - gap * (rows - 1)) / rows, cw * 0.9f);
         float y0 = top + (area.bottom - top - (ch * rows + gap * (rows - 1))) / 2;
@@ -928,10 +1201,13 @@ final class HudView extends View {
             cell.bottom = cell.top + ch;
             cells.add(cell);
             int id = slots[i][0], count = slots[i][1];
-            fill.setColor(PANEL);
-            if (id == 0) fill.setAlpha(110);
-            c.drawRoundRect(cell, 1.5f * u, 1.5f * u, fill);
-            fill.setAlpha(255);
+            if (statusLayout) slotBack(c, cell, id == 0, u);
+            else {
+                fill.setColor(PANEL);
+                if (id == 0) fill.setAlpha(110);
+                c.drawRoundRect(cell, 1.5f * u, 1.5f * u, fill);
+                fill.setAlpha(255);
+            }
             if (dragging && i != dragSlot && i == slotAt(dragX, dragY)) {   // where it would drop
                 stroke.setColor(PLAYER);
                 stroke.setStrokeWidth(0.6f * u);
@@ -953,8 +1229,11 @@ final class HudView extends View {
                 c.drawRoundRect(tmp, 1.3f * u, 1.3f * u, stroke);
                 stroke.setAlpha(255);
             }
-            if (id == 0) continue;
-            if (i == state.equipSlot && id == state.equipId) {
+            if (id == 0) {
+                if (statusLayout && i == selSlot) chosenEdge(c, cell, u, now);
+                continue;
+            }
+            if (!statusLayout && i == state.equipSlot && id == state.equipId) {   // (the status page shows it at the top)
                 stroke.setColor(CURRENT);
                 stroke.setStrokeWidth(0.6f * u);
                 tmp.set(cell);
@@ -964,7 +1243,9 @@ final class HudView extends View {
             boolean lifted = dragging && i == dragSlot;
             Bitmap pic = picture(id);
             if (pic != null) {
-                RectF space = new RectF(cell.left + 2 * u, cell.top + 2 * u, cell.right - 2 * u, cell.bottom - ch * 0.28f);
+                RectF space = statusLayout                    // the status page: the picture fills its slot
+                        ? new RectF(cell.left + 0.9f * u, cell.top + 0.9f * u, cell.right - 0.9f * u, cell.bottom - 0.9f * u)
+                        : new RectF(cell.left + 2 * u, cell.top + 2 * u, cell.right - 2 * u, cell.bottom - ch * 0.28f);
                 float k = Math.min(space.width() / pic.getWidth(), space.height() / pic.getHeight());
                 float pw = pic.getWidth() * k, ph = pic.getHeight() * k;
                 tmp.set(space.centerX() - pw / 2, space.centerY() - ph / 2, space.centerX() + pw / 2, space.centerY() + ph / 2);
@@ -1006,8 +1287,15 @@ final class HudView extends View {
                 String cs = Integer.toString(count);
                 text.setColor(TEXT);
                 text.setTextSize(ch * 0.22f);
+                if (statusLayout) {
+                    text.setTypeface(ST_FONT);
+                    text.setShadowLayer(0.5f * u, 0.2f * u, 0.2f * u, 0xFF000000);
+                }
                 c.drawText(cs, cell.right - 2 * u - text.measureText(cs), cell.bottom - 2 * u, text);
+                text.clearShadowLayer();
+                text.setTypeface(SANS);
             }
+            if (statusLayout && i == selSlot) chosenEdge(c, cell, u, now);
         }
         if (dragging && dragSlot < n) {                      // the dragged item under the finger
             Bitmap pic = picture(slots[dragSlot][0]);

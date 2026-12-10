@@ -18,9 +18,8 @@ The code here is under the MIT license (LICENSE); it builds on
 
 ## Download
 
-[Releases](https://github.com/RetroWave64/re3-recomp/releases) has
-`re3-recomp-<version>-android-arm64.apk` (up to v1.2.0: `re3-recomp-<version>.apk`),
-"RE3 (builds on device)": the app without any of the game in it. Install it on an arm64 Android 11+
+[Releases](https://github.com/RetroWave64/re3-recomp/releases) has `re3-recomp-<version>.apk`, "RE3
+(builds on device)": the app without any of the game in it. Install it on an arm64 Android 11+
 device (made for the AYN Thor), then choose your GOG game folder as described in
 [Putting the game on the device](#putting-the-game-on-the-device). The app copies the game
 files and recompiles your own ResidentEvil3.exe and RE3_MERCE.exe on the device, once: about
@@ -59,8 +58,12 @@ files and recompiles your own ResidentEvil3.exe and RE3_MERCE.exe on the device,
 - A start screen: Resident Evil 3 or The Mercenaries, and OPTIONS. PICTURE there is the
   picture size: 640x480 (the default: about a third of the work of 1024x768, so the Thor runs
   cooler and holds 30 fps in busy scenes) or 1024x768 (sharper models and text). It is the
-  game's own setting in `bio3.ini`, written before each start. TRACKER OFF leaves the bottom
-  screen black; the tracker still keeps the rooms you explore, for when it is back on.
+  game's own setting in `bio3.ini`, written before each start. TRACKER: MAP (the default)
+  opens the bottom screen on the map; STATUS on a page laid out as the game's status screen
+  (Jill's face from the game's own picture, your condition with the heartbeat and the weapon
+  in hand, the item grid, EQUIP, USE, COMBINE and SORT for the chosen slot, and the chosen
+  item's name with MAP, which turns the page to the map); OFF leaves the bottom screen black.
+  The tracker still keeps the rooms you explore, for when it is back on.
 - A mini-map for a device with one screen: the tracker's map and the room's name in the
   game's top-left corner, while you are in play (not over the game's own map or menus). A
   tap makes it bigger, another smaller again. MINI MAP in OPTIONS: AUTO (the default) shows
@@ -69,6 +72,9 @@ files and recompiles your own ResidentEvil3.exe and RE3_MERCE.exe on the device,
   pauses and asks: BACK TO THE MENU returns to the start screen (in the Collection, its
   menu) without closing the app; KEEP PLAYING (or B) carries on. A movie paused this way
   keeps its sound in step.
+- A frame counter: PERFORMANCE ON in OPTIONS shows, in the top-right corner, the frames a
+  second, the average and longest time between frames (ms) and the drawing time a frame.
+  The game runs at 30 frames a second (33 ms a frame); its title menu at 60.
 - Setup on the device from your own GOG folder: no PC tools needed.
 - Touch controls for a device without a controller: a stick and ACTION, RUN, AIM, AIM FIRE
   (aims, then fires while held), MAP (also skips a movie) and ITEMS. TOUCH in OPTIONS:
@@ -118,10 +124,9 @@ Windows).
 - **With the game in it** (steps 1-4): the APK holds the game's code, recompiled from your
   exe, so it is for your own devices only. The outputs (`gen/`, `out/`, `build/`, the APK)
   stay on your PC.
-- **Without the game** (`sh tools/build_ondevice.sh`, after step 1):
-  `build/re3-recomp-<version>-android-arm64.apk`, "RE3 (builds on device)", holds the runtime,
-  the tracker and a toolchain (pcrecomp's lifter on Python, clang and lld for Android) but none
-  of the game. At setup it recompiles the
+- **Without the game** (`sh tools/build_ondevice.sh`, after step 1): `build/re3-recomp-<version>.apk`,
+  "RE3 (builds on device)", holds the runtime, the tracker and a toolchain (pcrecomp's lifter
+  on Python, clang and lld for Android) but none of the game. At setup it recompiles the
   user's own ResidentEvil3.exe and RE3_MERCE.exe on the device: about 2.5 minutes each on the
   Thor, once. The script downloads the pinned Termux packages it packs (about 75 MB) into
   `build/termux` the first time. This APK can be shared: it is the one in the releases.
@@ -148,7 +153,7 @@ Windows).
    `adb install -r`, then set the game up as above.
 
 Don't share the APK made with the game in it, or anything else in `gen/`, `out/` or `build/`:
-they contain the game. Only `build/re3-recomp-<version>-android-arm64.apk` can be shared.
+they contain the game. Only `build/re3-recomp-<version>.apk` can be shared.
 
 ## Fixes
 
@@ -163,6 +168,9 @@ they contain the game. Only `build/re3-recomp-<version>-android-arm64.apk` can b
 - The renderer draws in software: it now takes a faster path for every pixel and only uses
   the phone's faster cores (the Thor's three small ones draw 7-10 times slower and held frames
   up), about 20% less CPU at 1024x768 with the same picture (`patches/pcrecomp-0002`).
+- Fire and explosions dropped the game to 23-25 fps: they cover the screen many times over
+  with see-through layers. Those layers now draw 3-5 times faster, and a busy scene's drawing
+  time about halves (`patches/pcrecomp-0007`).
 
 The tracker's map is made again on the device after an update when its format changed.
 

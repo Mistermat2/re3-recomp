@@ -208,6 +208,10 @@ public class GameActivity extends SDLActivity {
             addContentView(touch, new android.view.ViewGroup.LayoutParams(
                     android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
         }
+        if (perfShown(this))
+            addContentView(new PerfOverlay(this), new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.TOP | android.view.Gravity.END));
     }
 
     @Override
@@ -267,7 +271,7 @@ public class GameActivity extends SDLActivity {
         tracker.start();
         if (bottom != null) {
             try {
-                hud = new HudPresentation(this, bottom, tracker);
+                hud = new HudPresentation(this, bottom, tracker, trackerStatus(this));
                 hud.setOnDismissListener(d -> { if (hud == d) hud = null; });
                 hud.show();
                 if (!trackerShown(this)) hide(hud);
@@ -288,10 +292,23 @@ public class GameActivity extends SDLActivity {
     /** The start screen's settings (SharedPreferences "start", GameFiles.prefs) and its TRACKER
      *  setting: off leaves the bottom screen black. */
     public static final String PREFS = "start", PREF_TRACKER = "tracker";
+    /** TRACKER STATUS: the bottom screen opens on the status page instead of the map. */
+    public static final String PREF_TRACKER_STATUS = "tracker_status";
+
+    static boolean trackerStatus(android.content.Context c) {
+        return c.getSharedPreferences(GameFiles.prefs(PREFS), MODE_PRIVATE).getBoolean(PREF_TRACKER_STATUS, false);
+    }
     /** MINI MAP: the tracker's map over the game, in its top-left corner. AUTO when there is no
      *  bottom screen, ON always, OFF never. */
     public static final String PREF_MINIMAP = "minimap", MINIMAP_AUTO = "auto", MINIMAP_ON = "on", MINIMAP_OFF = "off";
     public static final String[] MINIMAPS = { MINIMAP_AUTO, MINIMAP_ON, MINIMAP_OFF };
+
+    /** PERFORMANCE: the frame rate over the game (PerfOverlay). Off by default. */
+    public static final String PREF_PERF = "perf";
+
+    public static boolean perfShown(android.content.Context c) {
+        return c.getSharedPreferences(GameFiles.prefs(PREFS), MODE_PRIVATE).getBoolean(PREF_PERF, false);
+    }
 
     public static boolean trackerShown(android.content.Context c) {
         return c.getSharedPreferences(GameFiles.prefs(PREFS), MODE_PRIVATE).getBoolean(PREF_TRACKER, true);

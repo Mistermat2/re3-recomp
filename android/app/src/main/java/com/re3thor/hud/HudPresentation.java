@@ -33,9 +33,13 @@ public final class HudPresentation extends Presentation {
         return fallback;
     }
 
-    public HudPresentation(Context outer, Display display, Tracker tracker) {
+    private final boolean statusPage;
+
+    /** statusPage: opens on the status page (TRACKER STATUS) instead of the map. */
+    public HudPresentation(Context outer, Display display, Tracker tracker, boolean statusPage) {
         super(outer, display);
         this.tracker = tracker;
+        this.statusPage = statusPage;
     }
 
     @Override
@@ -49,6 +53,21 @@ public final class HudPresentation extends Presentation {
         File items = new File(tracker.gameDir(), "items");
         items.mkdirs();                                     // made by the app, so adb can push into it
         view.setItemDir(items);
+        view.setStatusLayout(statusPage);
+        if (statusPage) {
+            // Jill's face from the status screen's picture: set-ups from before it was exported
+            // get it now, off the main thread (it reads Rofs4.dat)
+            HudView v = view;
+            new Thread(() -> {
+                try {
+                    com.re3thor.setup.MapExport.exportFaces(tracker.gameDir(), items);
+                } catch (Exception e) {
+                    android.util.Log.w("re3", "no face for the status page", e);
+                }
+                File f = new File(items, "face_jill.png");
+                v.post(() -> v.setFace(f));
+            }, "faces").start();
+        }
     }
 
     @Override

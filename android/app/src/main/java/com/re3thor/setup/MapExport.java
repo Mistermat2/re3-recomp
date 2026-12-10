@@ -35,9 +35,11 @@ public final class MapExport {
         Map<String, Object> md = mapdata(readFile(new File(gameDir, "Rofs13.dat")), "Rofs13.dat");
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> rooms = (List<Map<String, Object>>) md.get("rooms");
-        Map<String, Object> gm = gamemap(readFile(new File(gameDir, "Rofs4.dat")), rooms);
+        byte[] rofs4 = readFile(new File(gameDir, "Rofs4.dat"));
+        Map<String, Object> gm = gamemap(rofs4, rooms);
         if (keepNames != null) gm.putAll(keepNames);
         Map<String, byte[]> pics = items(readFile(new File(gameDir, "Rofs3.dat")));
+        pics.putAll(faces(rofs4));
         File itemDir = new File(outDir, "items");
         itemDir.mkdirs();
         for (Map.Entry<String, byte[]> e : pics.entrySet()) writeFile(new File(itemDir, e.getKey()), e.getValue());
@@ -766,6 +768,46 @@ public final class MapExport {
     }
 
     // ---------------------------------------------------------------- items/
+
+    /** The faces on the status screen's picture (STMAIN0U.TIM in Rofs4.dat, an 8-bit TIM with
+     *  four colour tables, the faces in the third): Jill's and Carlos's, under their names in its
+     *  bottom-left corner -> "face_jill.png", "face_carlos.png". */
+    public static Map<String, byte[]> faces(byte[] rofs4) throws IOException {
+        byte[] d = Rofs.read(rofs4, "STMAIN0U.TIM");
+        if (d == null || Le.s32(d, 0) != 0x10 || Le.s32(d, 4) != 9) throw new IllegalStateException("no STMAIN0U.TIM");
+        int q = 8;
+        int size = Le.s32(d, q), cw = Le.u16(d, q + 8), ch = Le.u16(d, q + 10);
+        if (cw * ch < 3 * 256) throw new IllegalStateException("STMAIN0U.TIM: " + cw * ch + " colours");
+        int pal = q + 12 + 2 * 2 * 256;                         // the third table
+        q += size;
+        int w = Le.u16(d, q + 8) * 2, px = q + 12;
+        int[][] cells = { { 0, 201, 40, 46 }, { 42, 201, 38, 46 } };
+        String[] names = { "face_jill.png", "face_carlos.png" };
+        Map<String, byte[]> out = new LinkedHashMap<>();
+        for (int k = 0; k < cells.length; k++) {
+            int x0 = cells[k][0], y0 = cells[k][1], cw2 = cells[k][2], ch2 = cells[k][3];
+            byte[] rgba = new byte[cw2 * ch2 * 4];
+            for (int y = 0; y < ch2; y++)
+                for (int x = 0; x < cw2; x++) {
+                    int c = Le.u16(d, pal + 2 * (d[px + (y0 + y) * w + x0 + x] & 0xFF)), o = (y * cw2 + x) * 4;
+                    rgba[o] = (byte) ((c & 31) * 255 / 31);
+                    rgba[o + 1] = (byte) ((c >> 5 & 31) * 255 / 31);
+                    rgba[o + 2] = (byte) ((c >> 10 & 31) * 255 / 31);
+                    rgba[o + 3] = (byte) 255;
+                }
+            out.put(names[k], png(cw2, ch2, rgba));
+        }
+        return out;
+    }
+
+    /** Writes the faces into items/ if they aren't there (set-ups from before they were
+     *  exported get them the first time the tracker opens). */
+    public static void exportFaces(File gameDir, File itemDir) throws IOException {
+        if (new File(itemDir, "face_jill.png").isFile()) return;
+        itemDir.mkdirs();
+        for (Map.Entry<String, byte[]> e : faces(readFile(new File(gameDir, "Rofs4.dat"))).entrySet())
+            writeFile(new File(itemDir, e.getKey()), e.getValue());
+    }
 
     private static final int FRAME = 2;
 

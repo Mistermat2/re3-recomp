@@ -1,0 +1,36 @@
+diff --git a/runtime/win32hle/screen.c b/runtime/win32hle/screen.c
+index ad7a220..e819330 100644
+--- a/runtime/win32hle/screen.c
++++ b/runtime/win32hle/screen.c
+@@ -107,6 +107,9 @@ const char *hle_screen_settings(int *bars, int *fullscreen) {
+ static uint32_t *g_conv;                                 /* 8-bit frames converted */
+ static size_t g_conv_n;
+ void (*hle_screen_frame_hook)(const uint8_t *px, int w, int h, int pitch, int bpp);   /* a recorder, a checksum */
++/* Each new frame shown (a flip, or the game changed the primary), on the presenting thread; not
++ * a repeat of the last one; flip: it came by a flip. For a host's frame counter. */
++void (*hle_screen_fresh_hook)(int flip);
+ /* A host's own picture at twice the size (an HD layer): fills out with 2w x
+  * 2h XRGB from the 16-bit frame and returns 1, or returns 0 for the 1x. */
+ int (*hle_screen_compose_hook)(const uint8_t *px16, int pitch, int w, int h, uint32_t *out);
+@@ -307,7 +310,9 @@ static void present(int flip) {
+     g_src_w = w, g_src_h = h;
+     if (!flip && seq == g_shown_seq && now - g_last_present < 250) return;
+     if (!flip && now - g_last_present < 15) return;
++    int fresh = flip || seq != g_shown_seq;
+     g_shown_seq = seq, g_last_present = now;
++    if (fresh && hle_screen_fresh_hook) hle_screen_fresh_hook(flip);
+     if (hle_screen_frame_hook) hle_screen_frame_hook(px, w, h, pitch, bpp);
+     if (!g_ren) return;
+ #ifdef __EMSCRIPTEN__
+diff --git a/runtime/win32hle/win32hle.h b/runtime/win32hle/win32hle.h
+index abe800a..19dfc03 100644
+--- a/runtime/win32hle/win32hle.h
++++ b/runtime/win32hle/win32hle.h
+@@ -364,6 +364,7 @@ int hle_screen_relative(void);
+ void hle_screen_title(const char *title);
+ extern int (*hle_screen_cursor_hook)(void);   /* nonzero: show the cursor the guest set (its Win32 menus); unset: the game draws its own */
+ extern void (*hle_screen_frame_hook)(const uint8_t *px, int w, int h, int pitch, int bpp);   /* each shown frame */
++extern void (*hle_screen_fresh_hook)(int flip);   /* each new frame shown (flip: by a flip), not a repeat */
+ extern int (*hle_screen_compose_hook)(const uint8_t *px16, int pitch, int w, int h, uint32_t *out);   /* a 2x picture */
+ /* Preferred over compose_hook when set: the presenter scales the 1x frame and
+  * blends this 2w x 2h ARGB8888 overlay (units' 2x pixels, transparent

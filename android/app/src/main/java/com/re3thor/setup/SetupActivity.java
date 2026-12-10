@@ -343,14 +343,21 @@ public final class SetupActivity extends Activity {
                 ? "Sharper models and text; the device works about three times as hard and runs warmer."
                 : "About a third of the work of 1024×768: cooler, and steady in busy scenes.");
         menu.label(picture, () -> "PICTURE   " + (prefs.getBoolean(PREF_SHARP, false) ? "1024 × 768" : "640 × 480"));
+        // TRACKER: MAP, then STATUS, then OFF (stored as on/off and the page it opens on)
+        java.util.function.IntSupplier trackerAt = () -> !prefs.getBoolean(GameActivity.PREF_TRACKER, true) ? 2
+                : prefs.getBoolean(GameActivity.PREF_TRACKER_STATUS, false) ? 1 : 0;
         Runnable flipTracker = () -> {
-            prefs.edit().putBoolean(GameActivity.PREF_TRACKER, !prefs.getBoolean(GameActivity.PREF_TRACKER, true)).apply();
+            int next = (trackerAt.getAsInt() + 1) % 3;
+            prefs.edit().putBoolean(GameActivity.PREF_TRACKER, next != 2)
+                    .putBoolean(GameActivity.PREF_TRACKER_STATUS, next == 1).apply();
             menu.refresh();
         };
-        TextView tracker = menu.add("", flipTracker, flipTracker, () -> prefs.getBoolean(GameActivity.PREF_TRACKER, true)
-                ? "The map, your condition and your items on the bottom screen."
-                : "The bottom screen stays black. The tracker still keeps the rooms you explore.");
-        menu.label(tracker, () -> "TRACKER   " + (prefs.getBoolean(GameActivity.PREF_TRACKER, true) ? "ON" : "OFF"));
+        String[] trackerHelp = {
+                "The map, your condition and your items on the bottom screen.",
+                "The bottom screen as the status screen: your condition, weapon and items. MAP turns it to the map.",
+                "The bottom screen stays black. The tracker still keeps the rooms you explore." };
+        TextView tracker = menu.add("", flipTracker, flipTracker, () -> trackerHelp[trackerAt.getAsInt()]);
+        menu.label(tracker, () -> "TRACKER   " + new String[] { "MAP", "STATUS", "OFF" }[trackerAt.getAsInt()]);
         Runnable flipMini = () -> {
             int i = java.util.Arrays.asList(GameActivity.MINIMAPS).indexOf(GameActivity.miniMapMode(this));
             prefs.edit().putString(GameActivity.PREF_MINIMAP, GameActivity.MINIMAPS[(i + 1) % GameActivity.MINIMAPS.length]).apply();
@@ -378,6 +385,14 @@ public final class SetupActivity extends Activity {
             }
         });
         menu.label(touch, () -> "TOUCH   " + TouchPad.mode(this).toUpperCase(java.util.Locale.ROOT));
+        Runnable flipPerf = () -> {
+            prefs.edit().putBoolean(GameActivity.PREF_PERF, !prefs.getBoolean(GameActivity.PREF_PERF, false)).apply();
+            menu.refresh();
+        };
+        TextView perf = menu.add("", flipPerf, flipPerf, () -> prefs.getBoolean(GameActivity.PREF_PERF, false)
+                ? "Frames a second and frame times in the top-right corner. The game runs at 30 (33 ms a frame)."
+                : "No frame counter over the game.");
+        menu.label(perf, () -> "PERFORMANCE   " + (prefs.getBoolean(GameActivity.PREF_PERF, false) ? "ON" : "OFF"));
         Runnable back = () -> { backFromOptions = true; showMenu(); };
         TextView done = menu.add("BACK", back, null, () -> "Back to the games.");
         menu.back = back;
@@ -386,6 +401,7 @@ public final class SetupActivity extends Activity {
         col.addView(tracker);
         col.addView(mini);
         col.addView(touch);
+        col.addView(perf);
         LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(-2, -2);
         gap.topMargin = (int) (8 * dp);
         col.addView(done, gap);
