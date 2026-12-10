@@ -171,6 +171,12 @@ they contain the game. Only `build/re3-recomp-<version>.apk` can be shared.
 - Fire and explosions dropped the game to 23-25 fps: they cover the screen many times over
   with see-through layers. Those layers now draw 3-5 times faster, and a busy scene's drawing
   time about halves (`patches/pcrecomp-0007`).
+- Hairlines along the tiles of backgrounds, movies and text, when the copied folder had no
+  `bio3.ini`: the game then turned on its texture adjust (a half-texel shift for 1999's graphics
+  cards), and, missing the display's Driver and Device, started in 16-bit colour, the slow
+  drawing path. The app now writes `TextureAdjust=off` and the whole `[Fullscreen]` block before
+  each start. The runtime also edits `bio3.ini` in place now instead of adding a section at every
+  write, and reports a 32-bit desktop as Windows does (`patches/pcrecomp-0008`).
 
 The tracker's map is made again on the device after an update when its format changed.
 

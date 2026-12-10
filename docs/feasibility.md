@@ -122,6 +122,22 @@ The sdkmanager listing for NDK/CMake came back empty; check again before asking.
   identical; blended ones differ by at most one step in a channel. The same alley scene drew in
   11.3 ms before and 5.9 ms after. `HLE_D3DINT=0` turns the integer rows off (to compare), and
   `HLE_D3DFPS=1` now also lists the six commonest kinds of pixel in each scene.
+- Hairline seams in the public app (backgrounds, the attract demo, the opening movie, the
+  title's text), not in the Collection. Its setup writes a `bio3.ini` with only `[General]` when
+  the copied folder has none, and two things followed from that. (1) The game reads `[Fullscreen]`
+  Driver, Device, Width, Height and BPP at 0x404D30, and its mode picker (0x40458B) uses them only
+  when Driver and Device both parse; otherwise it falls back to 640x480x16, which the rasteriser
+  draws on its slow path. Device is the HAL device's GUID, its 16 bytes each written low digit
+  first (`0ed36e48aa64fc1118f600000c0251e6`); `Driver=NULL` is the primary display. (2) With no
+  `[Video]` section the game writes its defaults, among them `TextureAdjust=on` (0x405A90 reads
+  it), a half-texel shift that makes every tile sample its neighbour's edge in this rasteriser:
+  that is the seams. GOG's own `bio3.ini` has `TextureAdjust=off`. Checked on the Thor with the
+  attract demo, which plays with no input: seams with it on, none with it off, the same with
+  `HLE_D3DINT=0` (so not the integer rows). The app now writes both before each start
+  (SetupActivity.applyPicture). `patches/pcrecomp-0008`: WritePrivateProfileStringA edits the key in
+  place (ini_edit.h; it appended a section at each call, so the file grew every run and a changed
+  value was never read back), ddraw reports a 32-bit desktop before the game sets a mode (it said
+  16, unlike GetDeviceCaps), and the mode log names the guest function that set it.
 - Attract demo never went back to the title: when the demo ends the game kills its task
   (0x4135E0: set the stop flag, signal the task's event, then spin at 0x41362B until the task's
   thread clears its handle). win32hle runs one guest thread at a time, and the spin made no call

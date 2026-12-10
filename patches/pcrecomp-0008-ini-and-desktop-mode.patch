@@ -1,0 +1,295 @@
+diff --git a/runtime/win32hle/ddraw.c b/runtime/win32hle/ddraw.c
+index 4884e2d..996d428 100644
+--- a/runtime/win32hle/ddraw.c
++++ b/runtime/win32hle/ddraw.c
+@@ -72,8 +72,12 @@
+ #define DDCKEY_SRCBLT          0x00000008u
+ #define SURF_TAIL              (64u << 10)
+ 
+-/* ---- the display ---- */
+-static int g_mode_w = 640, g_mode_h = 480, g_mode_bpp = 16, g_mode_set;
++/* ---- the display ----
++ * Before the game sets a mode, the display is the desktop: 32-bit, as every Windows desktop
++ * since Windows 8 is, and as GetDeviceCaps reports it (gdi32.c). A game that keeps the desktop
++ * mode from GetDisplayMode to go back to it later must get 32 bits: with 16 it went back to a
++ * 16-bit mode, which the rasteriser draws on its slow path. */
++static int g_mode_w = 640, g_mode_h = 480, g_mode_bpp = 32, g_mode_set;
+ static int g_trace = -1;
+ static int trace(void) { if (g_trace < 0) g_trace = getenv("HLE_DDTRACE") != NULL; return g_trace; }
+ 
+@@ -378,10 +382,13 @@ static void dd_GetVerticalBlankStatus(void) { if (A32(1)) MEM32(A32(1)) = (hle_t
+ static void dd_Initialize(void) { RET(DD_OK, 2); }
+ static void dd_RestoreDisplayMode(void) { RET(DD_OK, 1); }
+ static void dd_SetCooperativeLevel(void) { if (trace()) fprintf(stderr, "[ddraw] SetCooperativeLevel(0x%X)\n", A32(2)); RET(DD_OK, 3); }
++/* The log names the guest function that set the mode (g_cur_func; a lifted call's return
++ * address is the dispatcher's marker, not the call site): a game may set the mode from more
++ * than one place, and a 16-bit mode puts the rasteriser on its slow path. */
+ static void set_mode(int w, int h, int bpp) {
+     g_mode_w = w, g_mode_h = h, g_mode_bpp = bpp, g_mode_set = 1;
+     hle_set_screen_size(w, h);
+-    fprintf(stderr, "[ddraw] SetDisplayMode(%dx%dx%d)\n", w, h, bpp);
++    fprintf(stderr, "[ddraw] SetDisplayMode(%dx%dx%d) in sub_%08X\n", w, h, bpp, g_cur_func);
+ }
+ static void dd_SetDisplayMode(void)  { set_mode((int)A32(1), (int)A32(2), (int)A32(3)); RET(DD_OK, 4); }
+ static void dd2_SetDisplayMode(void) { set_mode((int)A32(1), (int)A32(2), (int)A32(3)); RET(DD_OK, 6); }
+diff --git a/runtime/win32hle/ini_edit.h b/runtime/win32hle/ini_edit.h
+new file mode 100644
+index 0000000..08b56db
+--- /dev/null
++++ b/runtime/win32hle/ini_edit.h
+@@ -0,0 +1,132 @@
++/*
++ * ini_edit.h - WritePrivateProfileString's edit of an .ini file's text, as Windows makes it:
++ *
++ *   key and val    the key's line in the section is replaced, or the key is added at the end of
++ *                  the section (before its trailing blank lines), or the section is added at the
++ *                  end of the file with the key;
++ *   key, val NULL  the key's line is removed;
++ *   key NULL       the section is removed, its header and lines.
++ *
++ * Only a section's first occurrence is edited, as GetPrivateProfileString reads only that one
++ * (a later copy of the section is left as it is). Section and key names match without case and
++ * without the spaces around them. New lines take the file's own line ending (CRLF when its first
++ * line ends so, LF otherwise; CRLF for a new file, as Windows writes). Pure: no file, no guest.
++ */
++#ifndef WIN32HLE_INI_EDIT_H
++#define WIN32HLE_INI_EDIT_H
++
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++
++typedef struct { char *p; size_t n, cap; int bad; } ini_buf_t;
++
++static void ini_put(ini_buf_t *b, const char *s, size_t n) {
++    if (b->bad) return;
++    if (b->n + n + 1 > b->cap) {
++        size_t cap = b->cap ? b->cap : 256;
++        while (b->n + n + 1 > cap) cap *= 2;
++        char *p = (char *)realloc(b->p, cap);
++        if (!p) { b->bad = 1; return; }
++        b->p = p, b->cap = cap;
++    }
++    memcpy(b->p + b->n, s, n);
++    b->n += n;
++    b->p[b->n] = 0;
++}
++static void ini_puts(ini_buf_t *b, const char *s) { ini_put(b, s, strlen(s)); }
++
++/* s[0..n) without the spaces and tabs at either end equals want, without case */
++static int ini_name_is(const char *s, size_t n, const char *want) {
++    while (n && (*s == ' ' || *s == '\t')) s++, n--;
++    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
++    while (*want == ' ' || *want == '\t') want++;
++    size_t w = strlen(want);
++    while (w && (want[w - 1] == ' ' || want[w - 1] == '\t')) w--;
++    return n == w && strncasecmp(s, want, n) == 0;
++}
++
++/* The text of in[0..n) with the edit made, in *out (malloc'd, NUL-terminated; free it).
++ * 0 when out of memory. */
++static int ini_edit(const char *in, size_t n, const char *sec, const char *key, const char *val, char **out, size_t *outn) {
++    ini_buf_t b = {0};
++    const char *eol = "\r\n";
++    const char *nl = (const char *)memchr(in, '\n', n);
++    if (nl) eol = (nl > in && nl[-1] == '\r') ? "\r\n" : "\n";
++    int state = 0;              /* 0 before the section, 1 in it, 2 after it */
++    int done = 0;               /* the key was replaced or removed (or the section removed) */
++    size_t blanks = 0;          /* the section's blank lines not yet written (a key goes before them) */
++    const char *bl = NULL;      /* where they start */
++    size_t i = 0;
++    int ended = 1;              /* the text ends with a line ending */
++    while (i < n) {
++        size_t j = i;
++        while (j < n && in[j] != '\n') j++;
++        size_t len = j - i, full = (j < n ? j + 1 : j) - i;     /* without and with its ending */
++        if (len && in[i + len - 1] == '\r') len--;
++        ended = j < n;
++        const char *s = in + i;
++        size_t k = 0;
++        while (k < len && (s[k] == ' ' || s[k] == '\t')) k++;
++        int header = k < len && s[k] == '[';
++        if (header) {
++            if (state == 1) {                             /* leaving the section */
++                if (key && val && !done) { ini_puts(&b, key); ini_puts(&b, "="); ini_puts(&b, val); ini_puts(&b, eol); done = 1; }
++                if (blanks && key) ini_put(&b, bl, (size_t)(s - bl));
++                blanks = 0;
++                state = 2;
++            }
++            if (state == 0) {
++                const char *e = (const char *)memchr(s + k, ']', len - k);
++                size_t nlen = (e ? (size_t)(e - s) : len) - k - 1;
++                if (ini_name_is(s + k + 1, nlen, sec)) {
++                    state = 1;
++                    if (!key) { done = 1; i += full; continue; }   /* the section removed: not its header */
++                }
++            }
++            ini_put(&b, s, full);
++            i += full;
++            continue;
++        }
++        if (state == 1) {
++            if (!key) { i += full; continue; }            /* the section removed: not its lines */
++            if (k == len) {                               /* blank: held, in case a key goes before it */
++                if (!blanks) bl = s;
++                blanks++;
++                i += full;
++                continue;
++            }
++            if (blanks) { ini_put(&b, bl, (size_t)(s - bl)); blanks = 0; }
++            const char *eq = (const char *)memchr(s, '=', len);
++            if (!done && eq && s[k] != ';' && ini_name_is(s, (size_t)(eq - s), key)) {
++                if (val) { ini_put(&b, s, (size_t)(eq - s) + 1); ini_puts(&b, val); ini_put(&b, s + len, full - len); }
++                done = 1;                                 /* replaced, or removed (not written) */
++                i += full;
++                continue;
++            }
++        }
++        ini_put(&b, s, full);
++        i += full;
++    }
++    if (state == 1) {                                     /* the section ran to the end */
++        if (key && val && !done) {
++            if (!ended && !blanks) ini_puts(&b, eol);
++            ini_puts(&b, key); ini_puts(&b, "="); ini_puts(&b, val); ini_puts(&b, eol);
++            done = 1;
++        }
++        if (blanks && key) ini_put(&b, bl, (size_t)(in + n - bl));
++        ended = 1;
++    }
++    if (state == 0 && key && val) {                       /* a new section at the end */
++        if (b.n && !ended) ini_puts(&b, eol);
++        ini_puts(&b, "["); ini_puts(&b, sec); ini_puts(&b, "]"); ini_puts(&b, eol);
++        ini_puts(&b, key); ini_puts(&b, "="); ini_puts(&b, val); ini_puts(&b, eol);
++    }
++    if (!b.p) ini_put(&b, "", 0);
++    if (b.bad) { free(b.p); return 0; }
++    *out = b.p;
++    *outn = b.n;
++    return 1;
++}
++
++#endif
+diff --git a/runtime/win32hle/kernel32_ext.c b/runtime/win32hle/kernel32_ext.c
+index 8ec90c5..80ed625 100644
+--- a/runtime/win32hle/kernel32_ext.c
++++ b/runtime/win32hle/kernel32_ext.c
+@@ -21,6 +21,7 @@
+ #include <sys/statvfs.h>
+ #include <sys/mman.h>
+ #include "win32hle.h"
++#include "ini_edit.h"
+ 
+ #ifdef __APPLE__                 /* struct stat's times by their BSD names */
+ #define st_mtim st_mtimespec
+@@ -665,15 +666,43 @@ static void k_GetPrivateProfileIntA(void) {              /* (sec,key,def,file) *
+     if (f) fclose(f);
+     RET((uint32_t)atoi(got ? buf : def), 4);
+ }
+-/* WritePrivateProfileStringA: append the key under a (possibly new) section;
+- * the reader takes the first match. A title that rewrites keys gets the
+- * in-place version when it needs it. */
++/* WritePrivateProfileStringA: the key replaced in place, added to its section, or
++ * the section added; a NULL value removes the key, a NULL key the section
++ * (ini_edit.h). The file is read whole and written back (into a mod's overlay
++ * when there is one, as other writes go). Appending a section at each call, as
++ * this did, grew the file every run and left the reader on the first, old value. */
+ static void k_WritePrivateProfileStringA(void) {         /* (sec,key,val,file) */
+     const char *sec = ASTR(0), *key = ASTR(1), *val = ASTR(2), *file = ASTR(3);
+-    if (file && sec && key) {
+-        FILE *f = ini_open(file, "a");
+-        if (f) { fprintf(f, "[%s]\n%s=%s\n", sec, key, val ? val : ""); fclose(f); }
++    if (!file || !sec) RET(1, 4);                        /* a NULL section flushes a cache: there is none */
++    char *text = NULL, *out = NULL;
++    size_t n = 0, outn = 0;
++    FILE *f = ini_open(file, "rb");
++    if (f) {
++        size_t cap = 0, got;
++        char chunk[4096];
++        while ((got = fread(chunk, 1, sizeof chunk, f)) > 0) {
++            if (n + got + 1 > cap) {
++                cap = (n + got + 1) * 2;
++                char *p = realloc(text, cap);
++                if (!p) { free(text); fclose(f); hle_set_last_error(8u); RET(0, 4); }
++                text = p;
++            }
++            memcpy(text + n, chunk, got);
++            n += got;
++        }
++        fclose(f);
++    } else if (!key || !val) {
++        RET(1, 4);                                       /* nothing to remove from a file that is not there */
+     }
++    int edited = ini_edit(text ? text : "", n, sec, key, val, &out, &outn);
++    free(text);
++    if (!edited) { hle_set_last_error(8u); RET(0, 4); }  /* ERROR_NOT_ENOUGH_MEMORY */
++    f = ini_open(file, "wb");
++    if (!f) { free(out); hle_set_last_error(errno_to_win(errno)); RET(0, 4); }
++    size_t put = fwrite(out, 1, outn, f);
++    int closed = fclose(f);
++    free(out);
++    if (put != outn || closed != 0) { hle_set_last_error(112u); RET(0, 4); }   /* ERROR_DISK_FULL */
+     RET(1, 4);
+ }
+ 
+diff --git a/runtime/win32hle/kernel32_ext_selftest.c b/runtime/win32hle/kernel32_ext_selftest.c
+index 6915879..9d664c1 100644
+--- a/runtime/win32hle/kernel32_ext_selftest.c
++++ b/runtime/win32hle/kernel32_ext_selftest.c
+@@ -28,12 +28,12 @@ static uint32_t V_Create, V_Read, V_Write, V_Close, V_GAlloc, V_GLock, V_GFree,
+ 
+ /* scratch guest memory (VAs, made in main) */
+ static const char g_ini_host[] = "/tmp/win32hle_k32ext.ini";
+-static uint32_t g_path, g_ini, g_sec, g_key, g_val, g_payload, g_readbuf, g_inibuf;
++static uint32_t g_path, g_ini, g_sec, g_key, g_val, g_val2, g_payload, g_readbuf, g_inibuf;
+ static uint32_t g_io;     /* bytes read/written out-param */
+ 
+ static int mem_eq;
+ static uint32_t g_global_ptr;
+-static int ini_ok;
++static int ini_ok, ini_rewrite_ok;
+ 
+ static void guest(void) {
+     GUEST_PROLOGUE(ENTRY_VA);
+@@ -79,6 +79,16 @@ static void guest(void) {
+     RECOMP_ICALL(V_GetIni);
+     ini_ok = strcmp((const char *)hle_ptr(g_inibuf), "1024") == 0;
+ 
++    /* the same key written again: replaced in place, and read back new */
++    PUSH32(esp, g_ini); PUSH32(esp, g_val2);
++    PUSH32(esp, g_key); PUSH32(esp, g_sec);
++    RECOMP_ICALL(V_WriteIni);
++    PUSH32(esp, g_ini); PUSH32(esp, 64);
++    PUSH32(esp, g_inibuf); PUSH32(esp, 0 /*default*/);
++    PUSH32(esp, g_key); PUSH32(esp, g_sec);
++    RECOMP_ICALL(V_GetIni);
++    ini_rewrite_ok = strcmp((const char *)hle_ptr(g_inibuf), "640") == 0;
++
+     eax = 0;
+ }
+ 
+@@ -89,7 +99,7 @@ int main(void) {
+     remove(g_ini_host);   /* the append-writer starts clean */
+     static const uint8_t payload[16] = { 1,2,3,4,5,6,7,8, 9,10,11,12,13,14,15,16 };
+     g_path = hle_guest_strdup("/tmp/win32hle_k32ext.dat"), g_ini = hle_guest_strdup(g_ini_host);
+-    g_sec = hle_guest_strdup("video"), g_key = hle_guest_strdup("width"), g_val = hle_guest_strdup("1024");
++    g_sec = hle_guest_strdup("video"), g_key = hle_guest_strdup("width"), g_val = hle_guest_strdup("1024"), g_val2 = hle_guest_strdup("640");
+     g_payload = hle_va(hle_alloc(16)), memcpy(hle_ptr(g_payload), payload, 16);
+     g_readbuf = hle_va(hle_alloc(16)), g_inibuf = hle_va(hle_alloc(64)), g_io = hle_va(hle_alloc(4));
+     win32hle_register(win32hle_kernel32);
+@@ -113,6 +123,15 @@ int main(void) {
+     ok("file write then read round-trips", mem_eq);
+     ok("GlobalAlloc/Lock write-through",    g_global_ptr);
+     ok(".ini write then read round-trips",  ini_ok);
++    ok(".ini rewrite reads the new value",  ini_rewrite_ok);
++    {   /* and the file holds the key once, not a section per write */
++        char text[256] = "";
++        FILE *f = fopen(g_ini_host, "rb");
++        size_t n = f ? fread(text, 1, sizeof text - 1, f) : 0;
++        if (f) fclose(f);
++        text[n] = 0;
++        ok(".ini rewrite edits in place", !strcmp(text, "[video]\r\nwidth=640\r\n"));
++    }
+ 
+     /* A mod's overlay: its file read instead of the game's, the game's where
+      * it has none, writes into the overlay (the game's file copied first when

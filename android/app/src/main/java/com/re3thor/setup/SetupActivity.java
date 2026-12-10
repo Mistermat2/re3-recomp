@@ -562,41 +562,93 @@ public final class SetupActivity extends Activity {
         }).start();
     }
 
-    /** The game's own picture size: [Fullscreen] Width and Height in bio3.ini, which it reads at start.
-     *  Also BPP=32: without it (a bio3.ini made here, when the copy had none) the game picks 16-bit
-     *  colour, which the renderer draws on its slow path, with hairline seams between background tiles. */
+    /** The Direct3D HAL device (IID_IDirect3DHALDevice, 84E63DE0-46AA-11CF-816F-0000C020156E) as the
+     *  game writes a device in bio3.ini: its 16 bytes in memory order, each low digit first. It is
+     *  the one device the runtime offers. */
+    static final String HAL_DEVICE = "0ed36e48aa64fc1118f600000c0251e6";
+
+    /** The game's own picture settings in bio3.ini, which it reads at start.
+     *
+     *  [Fullscreen] Driver, Device, Width, Height and BPP: the game takes the mode only when Driver
+     *  and Device name a device it finds (Driver=NULL is the primary display); otherwise it ignores
+     *  the other three and starts in 640x480 at 16-bit colour, which the renderer draws on its slow
+     *  path. GOG's bio3.ini has the right Driver and Device; a bio3.ini made here, or one from
+     *  elsewhere, may not, so all five are written.
+     *
+     *  [Video] TextureAdjust=off: "on" moves every texture half a texel (for 1999's graphics
+     *  cards), so each tile of a background, mask, movie frame or text samples its neighbour's
+     *  edge, and hairlines show along the tiles' edges. The renderer samples texels exactly, so it
+     *  needs no adjusting. GOG's bio3.ini has it off; the game writes "on" when the file has no
+     *  [Video] section, as a bio3.ini made here had none.
+     *
+     *  The file is also tidied: a section that appears more than once (the runtime's old ini
+     *  writer added one at every write) becomes one, each key keeping its first value. */
     static void applyPicture(File ini, boolean sharp) throws IOException {
         String w = sharp ? "1024" : "640", h = sharp ? "768" : "480";
-        List<String> lines = new ArrayList<>();
-        if (ini.isFile())
-            for (String l : new String(MapExport.readFile(ini), StandardCharsets.ISO_8859_1).split("\r?\n", -1)) lines.add(l);
-        while (!lines.isEmpty() && lines.get(lines.size() - 1).isEmpty()) lines.remove(lines.size() - 1);
-        int sec = -1, end = lines.size();
-        for (int i = 0; i < lines.size(); i++) {
-            String t = lines.get(i).trim();
-            if (t.startsWith("[")) {
-                if (sec >= 0) { end = i; break; }
-                if (t.equalsIgnoreCase("[Fullscreen]")) sec = i;
+        // sections by name (lower case), in the order first seen; "" holds lines before any section
+        java.util.LinkedHashMap<String, List<String>> secs = new java.util.LinkedHashMap<>();
+        java.util.Map<String, String> header = new java.util.HashMap<>();
+        java.util.Map<String, java.util.Set<String>> keys = new java.util.HashMap<>();
+        secs.put("", new ArrayList<>());
+        keys.put("", new java.util.HashSet<>());
+        String cur = "";
+        if (ini.isFile()) {
+            for (String l : new String(MapExport.readFile(ini), StandardCharsets.ISO_8859_1).split("\r?\n", -1)) {
+                String t = l.trim();
+                if (t.isEmpty()) continue;
+                if (t.startsWith("[")) {
+                    int e = t.indexOf(']');
+                    cur = (e > 0 ? t.substring(1, e) : t.substring(1)).trim().toLowerCase(java.util.Locale.ROOT);
+                    if (!secs.containsKey(cur)) {
+                        secs.put(cur, new ArrayList<>());
+                        keys.put(cur, new java.util.HashSet<>());
+                        header.put(cur, t);
+                    }
+                    continue;
+                }
+                int eq = l.indexOf('=');
+                if (eq > 0 && !t.startsWith(";")) {
+                    String k = l.substring(0, eq).trim().toLowerCase(java.util.Locale.ROOT);
+                    if (!keys.get(cur).add(k)) continue;        // a later copy of the key: the game reads the first
+                }
+                secs.get(cur).add(l);
             }
         }
-        if (sec < 0) {
-            lines.add("");
-            lines.add("[Fullscreen]");
-            sec = lines.size() - 1;
-            end = lines.size();
+        // { section, key, value }
+        String[][] want = {
+            { "Fullscreen", "Driver", "NULL" }, { "Fullscreen", "Device", HAL_DEVICE },
+            { "Fullscreen", "Width", w }, { "Fullscreen", "Height", h }, { "Fullscreen", "BPP", "32" },
+            { "Video", "TextureAdjust", "off" },
+        };
+        for (String[] skv : want) {
+            String name = skv[0].toLowerCase(java.util.Locale.ROOT);
+            if (!secs.containsKey(name)) {
+                secs.put(name, new ArrayList<>());
+                header.put(name, "[" + skv[0] + "]");
+            }
+            List<String> sec = secs.get(name);
+            boolean got = false;
+            for (int i = 0; i < sec.size(); i++) {
+                int eq = sec.get(i).indexOf('=');
+                if (eq > 0 && sec.get(i).substring(0, eq).trim().equalsIgnoreCase(skv[1])) { sec.set(i, skv[1] + "=" + skv[2]); got = true; }
+            }
+            if (!got) sec.add(skv[1] + "=" + skv[2]);
         }
-        boolean gotW = false, gotH = false, gotB = false;
-        for (int i = sec + 1; i < end; i++) {
-            String k = lines.get(i).split("=", 2)[0].trim();
-            if (k.equalsIgnoreCase("Width")) { lines.set(i, "Width=" + w); gotW = true; }
-            else if (k.equalsIgnoreCase("Height")) { lines.set(i, "Height=" + h); gotH = true; }
-            else if (k.equalsIgnoreCase("BPP")) { lines.set(i, "BPP=32"); gotB = true; }
+        StringBuilder s = new StringBuilder();
+        for (java.util.Map.Entry<String, List<String>> e : secs.entrySet()) {
+            if (!e.getKey().isEmpty()) {
+                if (s.length() > 0) s.append("\r\n");
+                s.append(header.get(e.getKey())).append("\r\n");
+            }
+            for (String l : e.getValue()) s.append(l).append("\r\n");
         }
-        if (!gotB) lines.add(end, "BPP=32");
-        if (!gotH) lines.add(end, "Height=" + h);
-        if (!gotW) lines.add(end, "Width=" + w);
-        try (OutputStream o = new FileOutputStream(ini)) {
-            o.write((String.join("\r\n", lines) + "\r\n").getBytes(StandardCharsets.ISO_8859_1));
+        byte[] out = s.toString().getBytes(StandardCharsets.ISO_8859_1);
+        if (ini.isFile() && java.util.Arrays.equals(out, MapExport.readFile(ini))) return;
+        File tmp = new File(ini.getPath() + ".tmp");
+        try (OutputStream o = new FileOutputStream(tmp)) { o.write(out); }
+        if (!tmp.renameTo(ini)) {
+            try (OutputStream o = new FileOutputStream(ini)) { o.write(out); }
+            tmp.delete();
         }
     }
 
