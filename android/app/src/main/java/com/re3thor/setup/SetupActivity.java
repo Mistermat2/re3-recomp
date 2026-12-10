@@ -562,7 +562,9 @@ public final class SetupActivity extends Activity {
         }).start();
     }
 
-    /** The game's own picture size: [Fullscreen] Width and Height in bio3.ini, which it reads at start. */
+    /** The game's own picture size: [Fullscreen] Width and Height in bio3.ini, which it reads at start.
+     *  Also BPP=32: without it (a bio3.ini made here, when the copy had none) the game picks 16-bit
+     *  colour, which the renderer draws on its slow path, with hairline seams between background tiles. */
     static void applyPicture(File ini, boolean sharp) throws IOException {
         String w = sharp ? "1024" : "640", h = sharp ? "768" : "480";
         List<String> lines = new ArrayList<>();
@@ -583,12 +585,14 @@ public final class SetupActivity extends Activity {
             sec = lines.size() - 1;
             end = lines.size();
         }
-        boolean gotW = false, gotH = false;
+        boolean gotW = false, gotH = false, gotB = false;
         for (int i = sec + 1; i < end; i++) {
             String k = lines.get(i).split("=", 2)[0].trim();
             if (k.equalsIgnoreCase("Width")) { lines.set(i, "Width=" + w); gotW = true; }
             else if (k.equalsIgnoreCase("Height")) { lines.set(i, "Height=" + h); gotH = true; }
+            else if (k.equalsIgnoreCase("BPP")) { lines.set(i, "BPP=32"); gotB = true; }
         }
+        if (!gotB) lines.add(end, "BPP=32");
         if (!gotH) lines.add(end, "Height=" + h);
         if (!gotW) lines.add(end, "Width=" + w);
         try (OutputStream o = new FileOutputStream(ini)) {
